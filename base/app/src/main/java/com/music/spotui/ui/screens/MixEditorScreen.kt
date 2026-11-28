@@ -10,11 +10,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -47,6 +51,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
@@ -125,7 +130,10 @@ fun MixEditorScreen(navController: NavController, playlistKey: String, idA: Stri
         if (!ready && !failed) while (true) { delay(300); polls++ }
     }
 
-    Column(Modifier.fillMaxSize().background(Immersive.Page)) {
+    // The status bar's inset is the screen's own to take: the shell insets nothing for this
+    // destination, and without it the title row sits under the clock. The page colour is
+    // drawn first, so it still runs under the status bar; only the content moves down.
+    Column(Modifier.fillMaxSize().background(Immersive.Page).statusBarsPadding()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp)) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -275,6 +283,8 @@ private fun MixEditorBody(
     val feasible = diagnoses.mapValues { it.value.plan != null }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = Immersive.Gutter, vertical = 8.dp)) {
+        Text(stringResource(R.string.mix_intro), color = Immersive.TextSecondary, fontSize = 13.sp)
+        Spacer(Modifier.height(14.dp))
         SongHeader(trackA.title, trackA.artist, ra)
         Spacer(Modifier.height(8.dp))
         Waveform(
@@ -287,6 +297,8 @@ private fun MixEditorBody(
                 if (next != offset) offset = next
             },
         )
+        Spacer(Modifier.height(6.dp))
+        Text(stringResource(R.string.mix_drag_hint), color = Immersive.TextSecondary, fontSize = 12.sp)
         Spacer(Modifier.height(14.dp))
         Waveform(peaksB, rb.duration, plan?.let { it.entryB to (it.entryB + it.length * it.speedB) }, fadePlan = null)
         Spacer(Modifier.height(8.dp))
@@ -315,6 +327,12 @@ private fun MixEditorBody(
                 }
             }
         }
+        // What the chosen style does, in one plain line; it follows the selection.
+        Text(
+            stringResource(mixStyleCaptionRes(style)),
+            color = Immersive.TextSecondary, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
         // Why a style is not offered, in the planner's own terms — only for the styles that
         // are greyed out, and nothing at all when every style is on the table.
         for (s in MixPlan.Style.entries) {
@@ -335,6 +353,8 @@ private fun MixEditorBody(
         )
         if (style == MixPlan.Style.CUT) Text(stringResource(R.string.mix_cut_note), color = Immersive.TextSecondary, fontSize = 12.sp,
             modifier = Modifier.padding(top = 4.dp))
+        else Text(stringResource(R.string.mix_caption_bars), color = Immersive.TextSecondary, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(10.dp))
         // Where the window ends: the stepper steps how early it ends (0: at the song's end).
         Stepper(
@@ -343,12 +363,16 @@ private fun MixEditorBody(
             onMinus = { offset = (offset - 1).coerceAtLeast(0) },
             onPlus = { offset = (offset + 1).coerceAtMost(16) },
         )
+        Text(stringResource(R.string.mix_caption_ends), color = Immersive.TextSecondary, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(14.dp))
         // The DJ EQ for this pair.
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.mix_eq_label), color = Immersive.Text, fontSize = 15.sp, modifier = Modifier.weight(1f))
             Switch(checked = eq, onCheckedChange = { eq = it })
         }
+        Text(stringResource(R.string.mix_caption_eq), color = Immersive.TextSecondary, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 4.dp))
         if (plan == null) {
             // The chosen window does not fit: the planner's own reason for these settings
             // when it gave one (on this path it always does), the general line otherwise.
@@ -407,7 +431,10 @@ private fun MixEditorBody(
                 }.padding(6.dp),
             )
         }
-        Spacer(Modifier.height(28.dp))
+        // The end of the scroll must clear the shell's floating bottom chrome (the mini
+        // player over the tab bar) in full: at the old 28 dp the Preview and Save buttons
+        // came to rest half under the mini player.
+        Spacer(Modifier.height(mixEditorBottomReserve()))
     }
 }
 
@@ -434,6 +461,36 @@ internal fun mixInitialOffset(existing: MixEdit?, autoEndA: Double?, contentEnd:
     existing?.endBarOffset
         ?: autoEndA?.let { ((contentEnd - it) / barSec).roundToInt().coerceIn(0, MixPlacement.MAX_END_OFFSET) }
         ?: 0
+
+/** The caption under the style row: what the chosen style does, worded from the planner's own behaviour. */
+internal fun mixStyleCaptionRes(style: MixPlan.Style): Int = when (style) {
+    MixPlan.Style.BLEND -> R.string.mix_caption_style_blend
+    MixPlan.Style.CUT -> R.string.mix_caption_style_cut
+    MixPlan.Style.FADE -> R.string.mix_caption_style_fade
+}
+
+/**
+ * What the Classic bottom bar measures above the navigation-bar inset: the mini player's
+ * 54 dp card, a 4 dp gap and the 58 dp tab strip (MainBottomNavigation) — 116 dp — cleared
+ * here with the same 140 dp the app's own over-chrome notices use (HiddenSongUndo).
+ */
+internal val MixEditorClassicChrome = 140.dp
+
+/**
+ * The room the editor's scroll keeps at its end so its last controls rest clear of the
+ * shell's bottom chrome: in the Immersive look the shell's own documented reserve
+ * ([Immersive.BottomChrome], the figure every Immersive page pads by); in Classic the
+ * navigation-bar inset plus [MixEditorClassicChrome].
+ */
+internal fun mixEditorBottomReserveFor(immersive: Boolean, navigationBarInset: Dp, immersiveReserve: Dp): Dp =
+    if (immersive) immersiveReserve else navigationBarInset + MixEditorClassicChrome
+
+@Composable
+internal fun mixEditorBottomReserve(): Dp = mixEditorBottomReserveFor(
+    immersive = com.music.spotui.ui.navigation.isImmersive(),
+    navigationBarInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+    immersiveReserve = Immersive.BottomChrome,
+)
 
 /** A BPM as the editor prints it: whole when it is whole, one decimal otherwise. */
 internal fun mixBpmText(bpm: Double): String =
@@ -514,9 +571,13 @@ private fun Waveform(
             drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
         }
         if (onDragTo != null && window != null) {
-            // The drag handle: the window's end edge, with a grip at its middle.
-            drawLine(accent, Offset(winR, 0f), Offset(winR, h), strokeWidth = 2.dp.toPx())
-            drawCircle(accent, radius = 5.dp.toPx(), center = Offset(winR, mid))
+            // The drag handle: the window's end edge, with a grip at its middle. The grip is
+            // clamped inside the waveform: when the window ends at the song's end, its edge
+            // IS the canvas's edge, and a grip centred there would be drawn half outside.
+            val grip = 5.dp.toPx()
+            val hx = winR.coerceIn(grip, (w - grip).coerceAtLeast(grip))
+            drawLine(accent, Offset(hx, 0f), Offset(hx, h), strokeWidth = 2.dp.toPx())
+            drawCircle(accent, radius = grip, center = Offset(hx, mid))
         }
     }
 }
