@@ -44,9 +44,27 @@ class MixEditsTest {
         MixEdits.edits.clear()
     }
 
+    @Test fun aMixSavedInLikedSongsIsFoundByThePlayerSeam() {
+        // Playback from Liked Songs (and from an artist's liked songs, which play inside it)
+        // reaches the player under the collection URI; the seam maps it to the key the Liked
+        // page's strips save under, and the edit is there.
+        val key = MixEdits.playlistKeyOf("spotify:collection:tracks")
+        assertEquals(MixEdits.LIKED_KEY, key)
+        MixEdits.edits.clear()
+        MixEdits.set(MixEdits.LIKED_KEY, "song-a", "song-b", edit)
+        assertEquals(edit, MixEdits.get(key!!, "song-a", "song-b"))
+        // The strip's marker reads the same store: the saved pair is Edited, an unsaved
+        // junction (and the reversed pair) is the plain strip.
+        assertTrue(MixEdits.has(MixEdits.LIKED_KEY, "song-a", "song-b"))
+        assertFalse(MixEdits.has(MixEdits.LIKED_KEY, "song-b", "song-c"))
+        assertFalse(MixEdits.has(MixEdits.LIKED_KEY, "song-b", "song-a"))
+        MixEdits.edits.clear()
+    }
+
     @Test fun playlistKeysComeFromPlayContexts() {
         assertEquals("local:abc", MixEdits.playlistKeyOf("localplaylist:abc"))
         assertEquals("imported:xyz", MixEdits.playlistKeyOf("scadify:imported:xyz"))
+        assertEquals(MixEdits.LIKED_KEY, MixEdits.playlistKeyOf(MixEdits.LIKED_CONTEXT_URI))
         // The queue, an album, a preview: no saved plans there.
         assertNull(MixEdits.playlistKeyOf(""))
         assertNull(MixEdits.playlistKeyOf("spotify:album:1"))

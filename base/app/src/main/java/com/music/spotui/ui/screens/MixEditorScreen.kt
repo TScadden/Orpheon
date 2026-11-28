@@ -81,6 +81,7 @@ internal object MixEditorTracks {
             ?.items?.firstOrNull { MixEdits.trackIdentity(Uri.parse(it.uri)) == identity }?.toTrack()
         playlistKey.startsWith("imported:") ->
             Graph.api.importedPlayableTrack(playlistKey.removePrefix("imported:"), identity)
+        playlistKey == MixEdits.LIKED_KEY -> Graph.api.likedPlayableTrack(identity)
         else -> null
     }
 }

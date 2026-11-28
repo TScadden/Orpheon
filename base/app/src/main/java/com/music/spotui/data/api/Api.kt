@@ -1065,6 +1065,19 @@ class Api constructor(
     }
 
     /**
+     * The row of Liked Songs that plays under [identity] (a MixEdits track identity), as the
+     * very track the player gets for it — the Mix editor resolves its pair through this, so
+     * the identity it edits under is the identity playback plans under. The rows searched
+     * are the page's own: this phone's catalog and file likes on top of the account's list.
+     */
+    fun likedPlayableTrack(identity: String): com.music.spotui.data.local.LocalTrack? {
+        val tracks = withLocalLiked(LikedCache.tracks.orEmpty())
+        return tracks.asSequence()
+            .map { com.music.spotui.extensions.ExtensionAudio.localTrack(it) }
+            .firstOrNull { com.music.spotui.data.local.MixEdits.trackIdentity(it.uri) == identity }
+    }
+
+    /**
      * An imported playlist as a page: read from this phone alone (its store), whole at once.
      * Its type is "imported": the context screens let its rows be removed and the list be
      * renamed, which the account's editable check would never allow with no account.

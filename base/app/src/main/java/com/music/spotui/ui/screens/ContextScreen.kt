@@ -1235,9 +1235,16 @@ private fun ContextContent(navController: NavController, vm: ContextViewModel, p
                     onSaved = { savedInSong = song },
                     handle = if (reordering) drag.handle(song.rowUid) else null,
                 ) }
-                // An imported playlist's junction into the next song: its Mix editor (and a saved mix's marker).
-                if (p.type == "imported" && index < listed.lastIndex && find.isBlank() && !reordering) {
-                    val mixKey = "imported:" + p.uri.removePrefix("scadify:imported:")
+                // A junction into the next song with a Mix editor (and a saved mix's marker):
+                // an imported playlist's, under its own key, and Liked Songs' (an artist's
+                // liked songs included — they play inside Liked Songs), under the key
+                // playback from Liked Songs presents to the player's saved-plan lookup.
+                val mixKey = when (p.type) {
+                    "imported" -> "imported:" + p.uri.removePrefix("scadify:imported:")
+                    "liked", "liked-artist" -> com.music.spotui.data.local.MixEdits.LIKED_KEY
+                    else -> null
+                }
+                if (mixKey != null && index < listed.lastIndex && find.isBlank() && !reordering) {
                     val idA = com.music.spotui.data.local.MixEdits.trackIdentity(com.music.spotui.extensions.ExtensionAudio.localTrack(song).uri)
                     val idB = com.music.spotui.data.local.MixEdits.trackIdentity(com.music.spotui.extensions.ExtensionAudio.localTrack(listed[index + 1]).uri)
                     com.music.spotui.ui.components.MixJunctionStrip(
