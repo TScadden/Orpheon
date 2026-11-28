@@ -42,8 +42,16 @@ object MixEdits {
     fun playlistKeyOf(contextUri: String): String? = when {
         contextUri.startsWith("localplaylist:") -> "local:" + contextUri.removePrefix("localplaylist:")
         contextUri.startsWith("scadify:imported:") -> "imported:" + contextUri.removePrefix("scadify:imported:")
+        // Liked Songs (and an artist's liked songs, which play inside it): the page's own URI.
+        contextUri == LIKED_CONTEXT_URI -> LIKED_KEY
         else -> null
     }
+
+    /** Liked Songs' own key: one list, whatever artist page or home tile it was opened from. */
+    const val LIKED_KEY = "liked"
+
+    /** The context URI every Liked Songs page carries (Api's liked and liked-artist pages). */
+    const val LIKED_CONTEXT_URI = "spotify:collection:tracks"
 
     /** The play context a local playlist hands the player, so its junctions find their edits. */
     fun localContextUri(playlistId: String) = "localplaylist:$playlistId"

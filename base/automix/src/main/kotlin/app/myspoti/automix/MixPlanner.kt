@@ -88,12 +88,47 @@ object MixPlanner {
      * choice for this pair, over the global DJ-EQ setting.
      */
     fun planCustom(a: TrackAnalysis, b: TrackAnalysis, style: MixPlan.Style, bars: Int, endBarOffset: Int,
-                   eq: Boolean, earliestExit: Double, s: Settings = Settings()): MixPlan? {
-        if (a.bars == 0 || b.bars == 0) return null
+                   eq: Boolean, earliestExit: Double, s: Settings = Settings()): MixPlan? =
+        planCustomDiagnosed(a, b, style, bars, endBarOffset, eq, earliestExit, s).plan
+
+    /** Why a hand-placed transition ([planCustom]) cannot be honoured, in the order the planner checks. */
+    sealed interface CustomRefusal {
+        /** Either song has no bars at all: no bar grid to place a window on. */
+        object NoBars : CustomRefusal
+        /** The window's end is at or before A's content start (or [planCustom]'s earliest exit): already passed. */
+        object WindowPassed : CustomRefusal
+        /** A has no checked beat grid at its end for the window to land on. */
+        object NoTailGrid : CustomRefusal
+        /** B has no checked beat grid at its start. */
+        object NoHeadGrid : CustomRefusal
+        /** A's end tempo and B's start tempo are too far apart to beat-match within the stretch limit. */
+        data class TempoTooFar(val bpmA: Double, val bpmB: Double, val stretch: Double, val limit: Double) : CustomRefusal
+        /** A half/double-time match asked to run long: two grooves meeting every other beat. */
+        object HalfDoubleTime : CustomRefusal
+        /** No downbeat or bar placement inside the asked window. */
+        object WindowFit : CustomRefusal
+        /** B has too little left after its entry for the window. */
+        object BTooShort : CustomRefusal
+    }
+
+    /** A hand-placed plan, or the refusal that stopped it: exactly one of the two is non-null. */
+    class CustomOutcome(val plan: MixPlan?, val refusal: CustomRefusal?) {
+        init { require((plan == null) != (refusal == null)) { "a custom outcome is a plan or a refusal" } }
+    }
+
+    /**
+     * [planCustom] with its reason: the same gates in the same order, so the refusal a caller
+     * words for the listener is the very check that stopped the plan — never a second opinion.
+     * Keys are not a gate here: harmonic distance shapes the automatic plans' scoring, but a
+     * hand-placed blend is the listener's own call and is never vetoed for its keys.
+     */
+    fun planCustomDiagnosed(a: TrackAnalysis, b: TrackAnalysis, style: MixPlan.Style, bars: Int, endBarOffset: Int,
+                            eq: Boolean, earliestExit: Double, s: Settings = Settings()): CustomOutcome {
+        if (a.bars == 0 || b.bars == 0) return CustomOutcome(null, CustomRefusal.NoBars)
         val n = bars.coerceIn(1, 32)
         val endBar = (a.bars - 1 - endBarOffset.coerceAtLeast(0)).coerceAtLeast(0)
         val endTime = a.barEnd(endBar)
-        if (endTime <= a.contentStart + 0.05 || endTime <= earliestExit) return null
+        if (endTime <= a.contentStart + 0.05 || endTime <= earliestExit) return CustomOutcome(null, CustomRefusal.WindowPassed)
         val sb = summary(b)
         return when (style) {
             MixPlan.Style.BLEND -> customBlend(a, b, sb, n, endTime, earliestExit, eq, s)
@@ -103,13 +138,15 @@ object MixPlanner {
     }
 
     private fun customBlend(a: TrackAnalysis, b: TrackAnalysis, sb: Summary, bars: Int, endTime: Double,
-                            earliest: Double, eq: Boolean, s: Settings): MixPlan? {
-        val ga = a.tail?.takeIf { !a.tailDown.isNaN() } ?: return null
-        val gb = b.head?.takeIf { !b.headDown.isNaN() } ?: return null
+                            earliest: Double, eq: Boolean, s: Settings): CustomOutcome {
+        val ga = a.tail?.takeIf { !a.tailDown.isNaN() } ?: return CustomOutcome(null, CustomRefusal.NoTailGrid)
+        val gb = b.head?.takeIf { !b.headDown.isNaN() } ?: return CustomOutcome(null, CustomRefusal.NoHeadGrid)
         val m = tempoMatch(ga.bpm, gb.bpm)
-        if (abs(m.speed - 1) > s.maxStretch) return null
+        if (abs(m.speed - 1) > s.maxStretch) {
+            return CustomOutcome(null, CustomRefusal.TempoTooFar(ga.bpm, gb.bpm, abs(m.speed - 1), s.maxStretch))
+        }
         // Half or double time over a long window is two grooves meeting every other beat (see blend()).
-        if (m.beatsPerB != 1.0 && bars > 8) return null
+        if (m.beatsPerB != 1.0 && bars > 8) return CustomOutcome(null, CustomRefusal.HalfDoubleTime)
         val barA = 4 * ga.period
         val len = bars * barA
         // The last downbeat whose whole window still ends by [endTime].
@@ -119,19 +156,19 @@ object MixPlanner {
             if (exit >= earliest) chosen = exit
             exit += barA
         }
-        val exitA = chosen ?: return null
-        val entry = entryCues(b, sb, gb).maxByOrNull { it.score }?.time ?: return null
-        if (entry + len * m.speed > b.contentEnd - 0.05) return null
+        val exitA = chosen ?: return CustomOutcome(null, CustomRefusal.WindowFit)
+        val entry = entryCues(b, sb, gb).maxByOrNull { it.score }?.time ?: return CustomOutcome(null, CustomRefusal.WindowFit)
+        if (entry + len * m.speed > b.contentEnd - 0.05) return CustomOutcome(null, CustomRefusal.BTooShort)
         val swapBar = bassSwapBar(b, sb, gb, entry, bars, barA, m.speed)
-        return MixPlan(MixPlan.Style.BLEND, exitA, entry, len, m.speed, bars * 4,
+        return CustomOutcome(MixPlan(MixPlan.Style.BLEND, exitA, entry, len, m.speed, bars * 4,
             swapBar / bars, 1.0 / (bars * 4), matchGain(a, b), restore(m.speed, gb.period),
             String.format("your mix: %d bars, %.1f→%.1f BPM", bars, ga.bpm, gb.bpm),
-            matchA = matchGainA(a, b), userEq = eq)
+            matchA = matchGainA(a, b), userEq = eq), null)
     }
 
     private fun customCut(a: TrackAnalysis, b: TrackAnalysis, sb: Summary, endTime: Double,
-                          earliest: Double, eq: Boolean, s: Settings): MixPlan? {
-        val ga = a.tail?.takeIf { !a.tailDown.isNaN() } ?: return null
+                          earliest: Double, eq: Boolean, s: Settings): CustomOutcome {
+        val ga = a.tail?.takeIf { !a.tailDown.isNaN() } ?: return CustomOutcome(null, CustomRefusal.NoTailGrid)
         val len = 2 * ga.period
         // The last downbeat whose cut has landed by [endTime] (a cut's length is its two beats;
         // the editor's bars set the blend and fade windows, not a cut's).
@@ -141,32 +178,33 @@ object MixPlanner {
             if (exit >= earliest) chosen = exit
             exit += 4 * ga.period
         }
-        val exitA = chosen ?: return null
+        val exitA = chosen ?: return CustomOutcome(null, CustomRefusal.WindowFit)
         val gb = b.head?.takeIf { !b.headDown.isNaN() }
         val entry = if (gb != null) entryCues(b, sb, gb).maxByOrNull { it.score }?.time ?: b.contentStart else b.contentStart
         val m = gb?.let { tempoMatch(ga.bpm, it.bpm) }
         val synced = m != null && abs(m.speed - 1) <= s.maxStretch
         val speed = if (synced) m!!.speed else 1.0
-        if (entry + len * speed > b.contentEnd - 0.05) return null
-        return MixPlan(MixPlan.Style.CUT, exitA, entry, len, speed, 2, 0.0, 0.5, matchGain(a, b),
+        if (entry + len * speed > b.contentEnd - 0.05) return CustomOutcome(null, CustomRefusal.BTooShort)
+        return CustomOutcome(MixPlan(MixPlan.Style.CUT, exitA, entry, len, speed, 2, 0.0, 0.5, matchGain(a, b),
             if (synced) restore(speed, gb!!.period) else 0.0, "your mix: cut",
-            matchA = matchGainA(a, b), userEq = eq)
+            matchA = matchGainA(a, b), userEq = eq), null)
     }
 
     private fun customFade(a: TrackAnalysis, b: TrackAnalysis, bars: Int, endTime: Double,
-                           earliest: Double, eq: Boolean): MixPlan? {
+                           earliest: Double, eq: Boolean): CustomOutcome {
         val barSec = a.tail?.let { 4 * it.period } ?: if (a.bpm > 0) 240.0 / a.bpm else 8.0
         var len = bars * barSec
         val gb = b.head?.takeIf { !b.headDown.isNaN() }
         val entry = if (gb != null) firstDown(gb, b.headDown, b.contentStart - 0.08) else b.contentStart
         len = min(len, b.contentEnd - entry)
-        if (len < 0.35) return null
+        if (len < 0.35) return CustomOutcome(null, CustomRefusal.BTooShort)
         val target = endTime - len
-        val exit = a.barStarts.lastOrNull { it <= target && it >= earliest } ?: target.takeIf { it >= earliest } ?: return null
+        val exit = a.barStarts.lastOrNull { it <= target && it >= earliest } ?: target.takeIf { it >= earliest }
+            ?: return CustomOutcome(null, CustomRefusal.WindowFit)
         val real = min(len, a.contentEnd - exit)
-        if (real < 0.35) return null
-        return MixPlan(MixPlan.Style.FADE, exit, entry, real, 1.0, 0, 0.5, 0.1, matchGain(a, b), 0.0,
-            String.format("your mix: fade of %d bars", bars), matchA = matchGainA(a, b), userEq = eq)
+        if (real < 0.35) return CustomOutcome(null, CustomRefusal.WindowFit)
+        return CustomOutcome(MixPlan(MixPlan.Style.FADE, exit, entry, real, 1.0, 0, 0.5, 0.1, matchGain(a, b), 0.0,
+            String.format("your mix: fade of %d bars", bars), matchA = matchGainA(a, b), userEq = eq), null)
     }
 
     /** Next: a short mix from the next downbeat; either analysis may be unavailable. */
