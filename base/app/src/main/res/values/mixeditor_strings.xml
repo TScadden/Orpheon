@@ -36,6 +36,14 @@
     <string name="mix_reason_half_double">%1$s can\'t run this long over a half/double-time match — try fewer bars</string>
     <string name="mix_reason_window_fit">%1$s doesn\'t fit at this placement — try fewer bars or a different spot</string>
     <string name="mix_reason_b_too_short">The next song is too short for a %1$s this long</string>
+    <string name="mix_intro">Pick how these two songs swap into each other — place the mix, then hear it with Preview.</string>
+    <string name="mix_drag_hint">Drag the pink window to move the mix.</string>
+    <string name="mix_caption_style_blend">Blend: the songs overlap on the beat, the second one bending its tempo to match the first.</string>
+    <string name="mix_caption_style_cut">Cut: an instant swap on a beat — no overlap, no fade.</string>
+    <string name="mix_caption_style_fade">Fade: the first song fades out while the second one fades in.</string>
+    <string name="mix_caption_bars">Bars set how long the swap lasts — the overlap in a blend, the fade in a fade.</string>
+    <string name="mix_caption_ends">Moves where the mix finishes in the first song — ending it early skips the song\'s tail.</string>
+    <string name="mix_caption_eq">The bass hands over from the first song to the second partway through the mix, so the low end never doubles up.</string>
     <string name="mix_header_stats">%1$s BPM · %2$s · %3$s</string>
     <string name="mix_saved_note">Saved — this junction plays your mix.</string>
 </resources>
