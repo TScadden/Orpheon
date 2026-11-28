@@ -4,6 +4,7 @@ package com.music.spotui.ui.screens
 import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,11 +44,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import app.myspoti.automix.MixPlacement
 import app.myspoti.automix.MixPlan
 import app.myspoti.automix.MixPlanner
 import app.myspoti.automix.TrackAnalysis
@@ -244,25 +248,44 @@ private fun MixEditorBody(
         })
     }
     var offset by remember {
-        mutableIntStateOf(existing?.endBarOffset ?: autoPlan?.let { ((ra.contentEnd - it.endA) / barSecA).roundToInt().coerceIn(0, 16) } ?: 0)
+        mutableIntStateOf(mixInitialOffset(existing, autoPlan?.endA, ra.contentEnd, barSecA))
     }
     var eq by remember { mutableStateOf(existing?.eq ?: AutoMix.djEq) }
 
-    val plan = remember(style, bars, offset, eq, ra, rb) {
-        MixPlanner.planCustom(ra, rb, style, bars, offset, eq, ra.contentStart, settings)
+    // The placement is one state however it is set: the stepper below and a drag across the
+    // outgoing waveform both write [offset], and everything drawn (the window, the fade
+    // curve, the summary) reads it back. [dragShift] is a drag's grip: how far the finger
+    // sits from the window's end, kept for the whole drag so the window follows the finger
+    // by the point it was taken hold of.
+    var dragShift by remember { mutableStateOf(0.0) }
+
+    val outcome = remember(style, bars, offset, eq, ra, rb) {
+        MixPlanner.planCustomDiagnosed(ra, rb, style, bars, offset, eq, ra.contentStart, settings)
     }
+    val plan = outcome.plan
     // A style is offered when it can be honoured at a middling window; the chosen window's own
-    // fit is the plan above (and the note under the controls when it does not fit).
-    val feasible = remember(ra, rb) {
+    // fit is the plan above (and the note under the controls when it does not fit). The probe
+    // is the diagnosed path, so a style that is not offered carries the planner's own reason.
+    val diagnoses = remember(ra, rb) {
         MixPlan.Style.entries.associateWith { s ->
-            MixPlanner.planCustom(ra, rb, s, 8, 0, eq, ra.contentStart, settings) != null
+            MixPlanner.planCustomDiagnosed(ra, rb, s, 8, 0, eq, ra.contentStart, settings)
         }
     }
+    val feasible = diagnoses.mapValues { it.value.plan != null }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = Immersive.Gutter, vertical = 8.dp)) {
         SongHeader(trackA.title, trackA.artist, ra)
         Spacer(Modifier.height(8.dp))
-        Waveform(peaksA, ra.duration, plan?.let { it.exitA to it.endA }, fadePlan = plan)
+        Waveform(
+            peaksA, ra.duration, plan?.let { it.exitA to it.endA }, fadePlan = plan,
+            onDragStart = { frac ->
+                dragShift = (plan?.endA ?: MixPlacement.endTimeForOffset(ra, offset)) - frac * ra.duration
+            },
+            onDragTo = { frac ->
+                val next = MixPlacement.offsetForEndTime(ra, frac * ra.duration + dragShift)
+                if (next != offset) offset = next
+            },
+        )
         Spacer(Modifier.height(14.dp))
         Waveform(peaksB, rb.duration, plan?.let { it.entryB to (it.entryB + it.length * it.speedB) }, fadePlan = null)
         Spacer(Modifier.height(8.dp))
@@ -291,6 +314,16 @@ private fun MixEditorBody(
                 }
             }
         }
+        // Why a style is not offered, in the planner's own terms — only for the styles that
+        // are greyed out, and nothing at all when every style is on the table.
+        for (s in MixPlan.Style.entries) {
+            val refusal = diagnoses.getValue(s).refusal ?: continue
+            Text(
+                mixRefusalText(s, refusal),
+                color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
         Spacer(Modifier.height(18.dp))
         // The window's length in bars (a cut's length is its two beats).
         Stepper(
@@ -316,8 +349,14 @@ private fun MixEditorBody(
             Switch(checked = eq, onCheckedChange = { eq = it })
         }
         if (plan == null) {
-            Text(stringResource(R.string.mix_no_fit), color = Immersive.TextSecondary, fontSize = 13.sp,
-                modifier = Modifier.padding(top = 10.dp))
+            // The chosen window does not fit: the planner's own reason for these settings
+            // when it gave one (on this path it always does), the general line otherwise.
+            val refusal = outcome.refusal
+            Text(
+                if (refusal != null) mixRefusalText(style, refusal) else stringResource(R.string.mix_no_fit),
+                color = Immersive.TextSecondary, fontSize = 13.sp,
+                modifier = Modifier.padding(top = 10.dp),
+            )
         } else {
             Text(plan.note, color = Immersive.TextTertiary, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
         }
@@ -386,14 +425,66 @@ private fun SongHeader(title: String, artist: String, a: TrackAnalysis) {
 }
 
 /**
+ * The editor's opening placement ("Ends N bars early"): a saved edit's own offset first, so a
+ * saved mix reopens exactly where it was left; else where the automatic plan ends; else the
+ * song's end (0). One derivation for the body's state and its test.
+ */
+internal fun mixInitialOffset(existing: MixEdit?, autoEndA: Double?, contentEnd: Double, barSec: Double): Int =
+    existing?.endBarOffset
+        ?: autoEndA?.let { ((contentEnd - it) / barSec).roundToInt().coerceIn(0, MixPlacement.MAX_END_OFFSET) }
+        ?: 0
+
+/** A BPM as the editor prints it: whole when it is whole, one decimal otherwise. */
+internal fun mixBpmText(bpm: Double): String =
+    if (bpm == bpm.roundToInt().toDouble()) "${bpm.roundToInt()}" else String.format("%.1f", bpm)
+
+/** A greyed-out style's reason, worded from the planner's own refusal — the cause is the planner's; only the words are here. */
+@Composable
+private fun mixRefusalText(style: MixPlan.Style, refusal: MixPlanner.CustomRefusal): String {
+    val label = stringResource(when (style) {
+        MixPlan.Style.BLEND -> R.string.mix_style_blend
+        MixPlan.Style.CUT -> R.string.mix_style_cut
+        MixPlan.Style.FADE -> R.string.mix_style_fade
+    })
+    return when (refusal) {
+        is MixPlanner.CustomRefusal.TempoTooFar -> stringResource(
+            R.string.mix_reason_tempo, label, mixBpmText(refusal.bpmA), mixBpmText(refusal.bpmB),
+            (refusal.stretch * 100).roundToInt(), (refusal.limit * 100).roundToInt(),
+        )
+        MixPlanner.CustomRefusal.NoBars -> stringResource(R.string.mix_reason_no_bars, label)
+        MixPlanner.CustomRefusal.WindowPassed -> stringResource(R.string.mix_reason_window_passed, label)
+        MixPlanner.CustomRefusal.NoTailGrid -> stringResource(R.string.mix_reason_no_tail_grid, label)
+        MixPlanner.CustomRefusal.NoHeadGrid -> stringResource(R.string.mix_reason_no_head_grid, label)
+        MixPlanner.CustomRefusal.HalfDoubleTime -> stringResource(R.string.mix_reason_half_double, label)
+        MixPlanner.CustomRefusal.WindowFit -> stringResource(R.string.mix_reason_window_fit, label)
+        MixPlanner.CustomRefusal.BTooShort -> stringResource(R.string.mix_reason_b_too_short, label)
+    }
+}
+
+/**
  * One song's waveform: its peaks, the transition [window] (seconds, of [durationSec])
  * highlighted, and — for the outgoing song — the plan's own fade curve over the window.
+ * With [onDragTo] the waveform is the placement drag surface: horizontal drags report the
+ * finger's position as a share of the song, and the window's end carries a handle.
  */
 @Composable
-private fun Waveform(peaks: FloatArray, durationSec: Double, window: Pair<Double, Double>?, fadePlan: MixPlan?) {
+private fun Waveform(
+    peaks: FloatArray, durationSec: Double, window: Pair<Double, Double>?, fadePlan: MixPlan?,
+    onDragStart: ((Float) -> Unit)? = null, onDragTo: ((Float) -> Unit)? = null,
+) {
     val base = Immersive.TextSecondary.copy(alpha = 0.55f)
     val accent = Immersive.Accent
-    Canvas(Modifier.fillMaxWidth().height(64.dp)) {
+    val dragStart = rememberUpdatedState(onDragStart)
+    val dragTo = rememberUpdatedState(onDragTo)
+    val dragModifier = if (onDragTo != null) {
+        Modifier.pointerInput(durationSec) {
+            detectHorizontalDragGestures(
+                onDragStart = { pos -> dragStart.value?.invoke(if (size.width > 0) pos.x / size.width else 0f) },
+                onHorizontalDrag = { change, _ -> dragTo.value?.invoke(if (size.width > 0) change.position.x / size.width else 0f) },
+            )
+        }
+    } else Modifier
+    Canvas(Modifier.fillMaxWidth().height(64.dp).then(dragModifier)) {
         if (durationSec <= 0 || peaks.isEmpty()) return@Canvas
         val w = size.width
         val h = size.height
@@ -420,6 +511,11 @@ private fun Waveform(peaks: FloatArray, durationSec: Double, window: Pair<Double
                 if (s == 0) path.moveTo(px, py) else path.lineTo(px, py)
             }
             drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
+        }
+        if (onDragTo != null && window != null) {
+            // The drag handle: the window's end edge, with a grip at its middle.
+            drawLine(accent, Offset(winR, 0f), Offset(winR, h), strokeWidth = 2.dp.toPx())
+            drawCircle(accent, radius = 5.dp.toPx(), center = Offset(winR, mid))
         }
     }
 }

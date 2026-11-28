@@ -28,6 +28,14 @@
     <string name="mix_automix_off">AutoMix is off — previews and saved mixes play through it.</string>
     <string name="mix_turn_on_automix">Turn on AutoMix</string>
     <string name="mix_no_fit">That window doesn\'t fit these songs — try fewer bars, end it earlier, or pick another style.</string>
+    <string name="mix_reason_tempo">%1$s needs closer tempos: %2$s vs %3$s BPM (about %4$d%% apart, limit %5$d%%)</string>
+    <string name="mix_reason_no_bars">%1$s isn\'t available — these songs\' beats weren\'t mapped</string>
+    <string name="mix_reason_window_passed">%1$s doesn\'t fit — the first song has too little left to place it</string>
+    <string name="mix_reason_no_tail_grid">%1$s needs a steady beat at the end of the first song — none was found</string>
+    <string name="mix_reason_no_head_grid">%1$s needs a steady beat at the start of the next song — none was found</string>
+    <string name="mix_reason_half_double">%1$s can\'t run this long over a half/double-time match — try fewer bars</string>
+    <string name="mix_reason_window_fit">%1$s doesn\'t fit at this placement — try fewer bars or a different spot</string>
+    <string name="mix_reason_b_too_short">The next song is too short for a %1$s this long</string>
     <string name="mix_header_stats">%1$s BPM · %2$s · %3$s</string>
     <string name="mix_saved_note">Saved — this junction plays your mix.</string>
 </resources>
