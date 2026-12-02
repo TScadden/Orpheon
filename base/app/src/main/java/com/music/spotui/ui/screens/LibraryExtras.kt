@@ -516,6 +516,12 @@ private fun YoutubeImportDialog(
     androidx.compose.runtime.DisposableEffect(session) { onDispose { session.cancel() } }
     androidx.compose.runtime.LaunchedEffect(session) { session.start(scope) }
     val state by session.state.collectAsState()
+    /** The WebView audio leg, while it runs: its page is shown below the status line. */
+    val web by session.webAudio.collectAsState()
+    androidx.compose.runtime.DisposableEffect(web) {
+        val w = web
+        onDispose { w?.destroy() }
+    }
     val done = state as? com.music.spotui.data.api.YoutubeImportState.Done
     val failed = state as? com.music.spotui.data.api.YoutubeImportState.Failed
     /** The read's leg-by-leg facts on screen (the Read details affordance), when asked for. */
@@ -529,6 +535,35 @@ private fun YoutubeImportDialog(
                 when (val s = state) {
                     com.music.spotui.data.api.YoutubeImportState.Reading ->
                         Text(stringResource(R.string.youtube_import_reading), color = AppMuted, fontSize = 14.sp)
+                    com.music.spotui.data.api.YoutubeImportState.FetchingWebAudio -> {
+                        // No ladder rung offered audio: the video's own player
+                        // is being asked in the page below — the user watches
+                        // the same player the leg listens to, and clears any
+                        // wall YouTube shows on its own page there.
+                        val w = web
+                        Text(
+                            stringResource(
+                                if (w?.phase == com.music.spotui.data.api.YoutubeWebAudioSession.Phase.NEEDS_USER) {
+                                    R.string.youtube_import_web_wall
+                                } else {
+                                    R.string.youtube_import_web_fetching
+                                },
+                            ),
+                            color = AppMuted, fontSize = 14.sp,
+                        )
+                        if (w != null) {
+                            Box(
+                                Modifier.fillMaxWidth().padding(top = 12.dp)
+                                    .height(420.dp)
+                                    .clipToBounds(),
+                            ) {
+                                androidx.compose.ui.viewinterop.AndroidView(
+                                    factory = { w.webView },
+                                    modifier = Modifier.fillMaxWidth().height(440.dp),
+                                )
+                            }
+                        }
+                    }
                     is com.music.spotui.data.api.YoutubeImportState.Downloading -> {
                         if (s.totalBytes > 0) {
                             val pct = (s.doneBytes * 100 / s.totalBytes).toInt()
@@ -565,6 +600,13 @@ private fun YoutubeImportDialog(
                                 modifier = Modifier.padding(top = 6.dp),
                             )
                         }
+                        // Which leg supplied the audio is in the readout —
+                        // on a success as much as a failure, it is the
+                        // evidence the next fix would be written against.
+                        TextButton(
+                            onClick = { showReadDetails = true },
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text(stringResource(R.string.import_read_details), color = Green, fontSize = 13.sp) }
                     }
                     is com.music.spotui.data.api.YoutubeImportState.Failed -> {
                         Text(youtubeFailureText(s.failure), color = AppText, fontSize = 14.sp)
@@ -581,6 +623,12 @@ private fun YoutubeImportDialog(
                     val progress: Float? = when (val s = state) {
                         is com.music.spotui.data.api.YoutubeImportState.Downloading ->
                             if (s.totalBytes > 0) (s.doneBytes.toFloat() / s.totalBytes).coerceIn(0f, 1f) else null
+                        com.music.spotui.data.api.YoutubeImportState.FetchingWebAudio ->
+                            web?.let { w ->
+                                if (w.expectedBytes > 0) {
+                                    (w.assembledBytes.toFloat() / w.expectedBytes).coerceIn(0f, 1f)
+                                } else null
+                            }
                         is com.music.spotui.data.api.YoutubeImportState.Cutting ->
                             if (s.total > 0) s.done.toFloat() / s.total else null
                         else -> null
@@ -602,6 +650,11 @@ private fun YoutubeImportDialog(
         },
         confirmButton = {
             when {
+                state is com.music.spotui.data.api.YoutubeImportState.FetchingWebAudio &&
+                    web?.phase == com.music.spotui.data.api.YoutubeWebAudioSession.Phase.NEEDS_USER ->
+                    TextButton(onClick = { web?.userContinue() }) {
+                        Text(stringResource(R.string.youtube_import_web_continue), color = Green)
+                    }
                 done != null -> TextButton(onClick = { onOpen(done.playlistId) }) {
                     Text(stringResource(R.string.youtube_import_open), color = Green)
                 }
