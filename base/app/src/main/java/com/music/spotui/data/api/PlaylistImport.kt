@@ -24,11 +24,20 @@ sealed interface PlaylistLink {
      * address, so it is kept whole.
      */
     data class Amazon(val url: String) : PlaylistLink
+
+    /**
+     * A single YouTube video (a watch link): not a playlist page to read but one
+     * long video that carries its own song list — the import cuts it into its
+     * songs and makes a local playlist of them (see YoutubeImport). A YouTube
+     * *playlist* link (a list id, no video) is not this and stays [Unknown].
+     */
+    data class YouTube(val videoId: String) : PlaylistLink
     object Unknown : PlaylistLink
 }
 
 object PlaylistLinks {
     private val SPOTIFY_ID = Regex("[A-Za-z0-9]{16,32}")
+    private val YOUTUBE_ID = Regex("[A-Za-z0-9_-]{11}")
 
     fun parse(raw: String): PlaylistLink {
         val s = raw.trim()
@@ -53,6 +62,27 @@ object PlaylistLinks {
             val id = if (at >= 0) seg.getOrNull(at + 1)?.substringBefore('?')?.substringBefore('#').orEmpty() else ""
             return if (id.isNotBlank()) PlaylistLink.Amazon(s) else PlaylistLink.Unknown
         }
+        // A single YouTube video: youtu.be/<id>, or a watch page on any YouTube
+        // host (www / m / music). The video id is the whole address of the thing.
+        // ([seg] counts the host as its first element; [path] is what follows it.)
+        val path = seg.drop(1)
+        if (host == "youtu.be") {
+            val id = path.firstOrNull()?.substringBefore('?')?.substringBefore('#').orEmpty()
+            return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
+        }
+        if (host == "youtube.com" || host.endsWith(".youtube.com")) {
+            if (path.firstOrNull()?.substringBefore('?') == "watch") {
+                val query = s.substringAfter('?', "").substringBefore('#')
+                val id = query.split('&').firstOrNull { it.startsWith("v=") }?.substring(2).orEmpty()
+                return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
+            }
+            // youtube.com/shorts/<id> is one video too (a short is rarely a
+            // compilation, but the tracklist read decides that honestly).
+            if (path.firstOrNull() == "shorts" || path.firstOrNull() == "embed" || path.firstOrNull() == "live") {
+                val id = path.getOrNull(1)?.substringBefore('?')?.substringBefore('#').orEmpty()
+                return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
+            }
+        }
         return PlaylistLink.Unknown
     }
 }
@@ -68,6 +98,9 @@ fun importedOrigin(p: ImportedPlaylist): String = p.origin.ifBlank {
     when (PlaylistLinks.parse(p.sourceUrl)) {
         is PlaylistLink.Spotify -> "spotify"
         is PlaylistLink.Amazon -> "amazon"
+        // A YouTube import makes a LOCAL playlist, never an ImportedPlaylist, so
+        // no stored playlist can carry this origin; the branch exists for the when.
+        is PlaylistLink.YouTube -> "youtube"
         PlaylistLink.Unknown -> if (p.sourceUrl.isBlank()) "csv" else ""
     }
 }
