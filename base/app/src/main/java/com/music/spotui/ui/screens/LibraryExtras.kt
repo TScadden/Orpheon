@@ -577,12 +577,12 @@ private fun YoutubeImportDialog(
                     if (progress != null) {
                         LinearProgressIndicator(
                             progress = { progress },
-                            color = Green, trackColor = Divider,
+                            color = Green, trackColor = AppText.copy(alpha = 0.15f),
                             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                         )
                     } else {
                         LinearProgressIndicator(
-                            color = Green, trackColor = Divider,
+                            color = Green, trackColor = AppText.copy(alpha = 0.15f),
                             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                         )
                     }
