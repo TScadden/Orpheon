@@ -53,7 +53,7 @@ class YoutubeReadPathTest {
         assertTrue(info.hasVideoDetails)
         assertTrue(info.title.startsWith("pov: you're tired."))
         assertEquals(2_127_000L, info.durationMs)
-        assertEquals(566, info.description.length)
+        assertEquals(567, info.description.length) // UTF-16 units, as the app measures them (the text holds an astral emoji)
         assertNull(info.audio) // UNPLAYABLE from the capturing address: facts, no audio.
     }
 
@@ -69,7 +69,7 @@ class YoutubeReadPathTest {
     @Test fun video1DescriptionFromTheRealAnswerCarriesAVideoWithNoChaptersAnywhere() {
         val info = playerInfo("video1-player-web.json")
         assertEquals(1_731_000L, info.durationMs)
-        assertEquals(774, info.description.length)
+        assertEquals(775, info.description.length) // UTF-16 units, as the app measures them
         // The chapter leg reads nothing for this video (see the panels test
         // below); the merge must still produce its eight songs.
         val songs = YoutubeTracklist.merge(emptyList(), info.description, info.durationMs)
@@ -140,7 +140,7 @@ class YoutubeReadPathTest {
         )!!
         assertTrue(combined.title.startsWith("pov: you're tired."))
         assertEquals(2_127_000L, combined.durationMs)
-        assertEquals(566, combined.description.length)
+        assertEquals(567, combined.description.length)
         assertNull(combined.audio)
     }
 
@@ -164,7 +164,7 @@ class YoutubeReadPathTest {
         val combined = YoutubeInnertube.combine(listOf(audio, playerInfo("video2-player-web.json")))!!
         // The audio is the first rung's; the description is the fullest any rung stated.
         assertEquals(140, combined.audio?.itag)
-        assertEquals(566, combined.description.length)
+        assertEquals(567, combined.description.length)
         // And with that description, the gate this import applies passes:
         val songs = YoutubeTracklist.merge(emptyList(), combined.description, combined.durationMs)
         assertEquals(8, songs.size)
