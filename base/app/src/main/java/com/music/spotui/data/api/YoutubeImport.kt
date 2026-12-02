@@ -52,6 +52,15 @@ class YoutubeReadout(val videoId: String) {
     /** Songs the two readings merged into (0 = the no-cuts refusal). */
     var mergedSegments: Int = 0
 
+    /**
+     * Which leg supplied the audio, when one did: "ladder ANDROID" for a
+     * player-endpoint rung, "webview (in-page direct url)" or "webview
+     * (captured ranges)" / "webview (captured segments)" for the WebView leg
+     * (see YoutubeWebAudio). Empty while no leg has — the line a success's
+     * Read details answers from, and a failure's readout is judged against.
+     */
+    var audioLeg: String = ""
+
     fun text(): String = buildString {
         appendLine("YOUTUBE READ")
         appendLine("video: $videoId")
@@ -66,6 +75,7 @@ class YoutubeReadout(val videoId: String) {
         appendLine("chapters parsed: $chaptersParsed ($chapterSegments songs after cleaning)")
         appendLine("description songs: $descriptionSegments")
         appendLine("merged tracklist: $mergedSegments songs")
+        appendLine("audio leg: ${audioLeg.ifBlank { "none" }}")
     }.trimEnd()
 }
 
@@ -122,56 +132,152 @@ data class YtPlayerInfo(
  * phones; from a datacenter address YouTube refuses most of the ladder, so
  * which rungs answer is a device question — the import's failure states say
  * plainly when no rung offered audio, and never pretend otherwise.
+ *
+ * The clients' identities are yt-dlp's, kept current from its source
+ * (yt_dlp/extractor/youtube/_base.py, INNERTUBE_CLIENTS, yt-dlp
+ * 2026.08.19): client names, versions, user agents (sent both as the HTTP
+ * header and inside the context, as yt-dlp sends them), the context fields
+ * each client carries, the X-YouTube-Client-Name header number, and the
+ * hl/timeZone/utcOffsetMinutes context tail yt-dlp enforces. The v37/v38
+ * ladder's identities dated from January 2024 (ANDROID 19.09.37, IOS
+ * 19.09.3, WEB 2.20240111) and YouTube refused them outright — HTTP 400,
+ * the request shape itself rejected, on a phone (readout, 2026-12-02).
+ * yt-dlp no longer ships static API keys (it reads each client's key from
+ * that client's own pages at runtime); the keys below remain the canonical
+ * public key of each client family, as before. Three rungs join after the
+ * original order: VISIONOS (yt-dlp's DEFAULT unauthenticated client — no
+ * sign-in, no proof-of-origin policy on its streams), TVHTML5 (likewise no
+ * sign-in), and WEB_REMIX on the music host. Even refreshed, a raw client
+ * may be told UNPLAYABLE where YouTube demands a real player session —
+ * that is the WebView leg's reason to exist (see YoutubeWebAudio).
  */
 object YoutubeInnertube {
     private val http by lazy {
         OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
     }
 
-    private data class Client(
+    /**
+     * One ladder client's identity, as a value: name, version, agent, key,
+     * host and header number are the request the platform's own clients
+     * send, so the read-path tests pin them against the yt-dlp table they
+     * were taken from.
+     */
+    data class Client(
         val label: String,
         val key: String,
         val ua: String,
+        /** The host the player endpoint is asked on ("www.youtube.com"; the music client has its own). */
+        val host: String,
+        /** The X-YouTube-Client-Name header's number for this client. */
+        val clientNameHeader: String,
         val clientJson: JSONObject,
     )
 
-    private fun clients(): List<Client> {
+    /** The browser agent the web-family rungs send (yt-dlp's UA template, a current Chrome). */
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+
+    private const val ANDROID_KEY = "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w"
+    private const val IOS_KEY = "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc"
+    private const val WEB_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+    private const val TV_KEY = "AIzaSyDCU8hByM-4DrUqRUYnGn-3llEO78bcxq8"
+
+    fun clients(): List<Client> {
+        // yt-dlp's context client: the client's own fields, then the tail it
+        // enforces on every context (hl, timeZone, utcOffsetMinutes); gl is
+        // this app's standing addition.
         fun client(name: String, version: String, vararg extra: Pair<String, Any>) = JSONObject().apply {
-            put("clientName", name); put("clientVersion", version); put("hl", "en"); put("gl", "US")
+            put("clientName", name); put("clientVersion", version)
             extra.forEach { (k, v) -> put(k, v) }
+            put("hl", "en"); put("gl", "US"); put("timeZone", "UTC"); put("utcOffsetMinutes", 0)
         }
+        val androidUa = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+        val vrUa = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        val iosUa = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        val visionUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+        val tvUa = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
         return listOf(
             Client(
-                "ANDROID", "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
-                "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
-                client("ANDROID", "19.09.37", "androidSdkVersion" to 30),
+                "ANDROID", ANDROID_KEY, androidUa, "www.youtube.com", "3",
+                client(
+                    "ANDROID", "21.26.364",
+                    "androidSdkVersion" to 30, "userAgent" to androidUa,
+                    "osName" to "Android", "osVersion" to "11",
+                ),
             ),
             Client(
-                "ANDROID_VR", "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
-                "com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                client("ANDROID_VR", "1.57.29", "androidSdkVersion" to 32, "deviceModel" to "Quest 3"),
+                "ANDROID_VR", ANDROID_KEY, vrUa, "www.youtube.com", "28",
+                client(
+                    "ANDROID_VR", "1.65.10",
+                    "deviceMake" to "Oculus", "deviceModel" to "Quest 3",
+                    "androidSdkVersion" to 32, "userAgent" to vrUa,
+                    "osName" to "Android", "osVersion" to "12L",
+                ),
             ),
             Client(
-                "IOS", "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
-                "com.google.ios.youtube/19.09.3 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)",
-                client("IOS", "19.09.3", "deviceModel" to "iPhone14,3", "deviceMake" to "Apple"),
+                "IOS", IOS_KEY, iosUa, "www.youtube.com", "5",
+                client(
+                    "IOS", "21.26.4",
+                    "deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
+                    "userAgent" to iosUa, "osName" to "iPhone", "osVersion" to "18.3.2.22D82",
+                ),
             ),
             Client(
-                "WEB_EMBEDDED_PLAYER", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-                client("WEB_EMBEDDED_PLAYER", "1.20240111.01.00"),
+                "WEB_EMBEDDED_PLAYER", WEB_KEY, BROWSER_UA, "www.youtube.com", "56",
+                client("WEB_EMBEDDED_PLAYER", "2.20260708.00.00"),
             ),
-            // Last for audio (its formats are signature-locked), first-class for
-            // facts: this client's player answer carries the video's full
-            // description — the tracklist's raw material — even where the
-            // mobile clients are refused outright (captured 2026-12-02).
+            // Last of the original order for audio (its formats are
+            // signature-locked), first-class for facts: this client's player
+            // answer carries the video's full description — the tracklist's
+            // raw material — even where the mobile clients are refused
+            // outright (captured 2026-12-02).
             Client(
-                "WEB", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-                client("WEB", "2.20240111.09.00"),
+                "WEB", WEB_KEY, BROWSER_UA, "www.youtube.com", "1",
+                client("WEB", "2.20260708.00.00"),
+            ),
+            // yt-dlp's default unauthenticated client: no sign-in required
+            // and no proof-of-origin policy on its streams — the strongest
+            // remaining candidate for a direct audio offer.
+            Client(
+                "VISIONOS", WEB_KEY, visionUa, "www.youtube.com", "101",
+                client(
+                    "VISIONOS", "1.02",
+                    "deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
+                    "userAgent" to visionUa, "osName" to "visionOS", "osVersion" to "26.5.23O471",
+                ),
+            ),
+            Client(
+                "TVHTML5", TV_KEY, tvUa, "www.youtube.com", "7",
+                client("TVHTML5", "7.20260707.07.00", "userAgent" to tvUa),
+            ),
+            Client(
+                "WEB_REMIX", WEB_KEY, BROWSER_UA, "music.youtube.com", "67",
+                client("WEB_REMIX", "1.20260707.12.00"),
             ),
         )
     }
+
+    /** The player request's body for one rung, as it goes on the wire. Pure: the tests pin its shape. */
+    fun requestBody(client: Client, videoId: String): JSONObject {
+        val context = JSONObject().put("client", client.clientJson)
+        if (client.label == "WEB_EMBEDDED_PLAYER") {
+            context.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com"))
+        }
+        return JSONObject()
+            .put("context", context)
+            .put("videoId", videoId)
+            .put("racyCheckOk", true)
+            .put("contentCheckOk", true)
+    }
+
+    /** The player request's headers for one rung (yt-dlp's generate_api_headers, minus its account headers). */
+    fun requestHeaders(client: Client): Map<String, String> = linkedMapOf(
+        "User-Agent" to client.ua,
+        "Content-Type" to "application/json",
+        "X-YouTube-Client-Name" to client.clientNameHeader,
+        "X-YouTube-Client-Version" to client.clientJson.optString("clientVersion"),
+        "Origin" to "https://${client.host}",
+    )
 
     /** One player answer → its facts. Pure: the ladder's tests drive this. */
     fun parsePlayer(root: JSONObject): YtPlayerInfo {
@@ -208,20 +314,10 @@ object YoutubeInnertube {
 
     /** One rung's answer (null when it offered nothing usable) and its readout leg. */
     private fun ask(client: Client, videoId: String): Pair<YtPlayerInfo?, YoutubeLeg> {
-        val context = JSONObject().put("client", client.clientJson)
-        if (client.label == "WEB_EMBEDDED_PLAYER") {
-            context.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com"))
-        }
-        val body = JSONObject()
-            .put("context", context)
-            .put("videoId", videoId)
-            .put("racyCheckOk", true)
-            .put("contentCheckOk", true)
         val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/player?key=${client.key}&prettyPrint=false")
-            .header("User-Agent", client.ua)
-            .header("Content-Type", "application/json")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .url("https://${client.host}/youtubei/v1/player?key=${client.key}&prettyPrint=false")
+            .apply { requestHeaders(client).forEach { (k, v) -> header(k, v) } }
+            .post(requestBody(client, videoId).toString().toRequestBody("application/json".toMediaType()))
             .build()
         var status: Int? = null
         var bytes = 0
@@ -235,7 +331,7 @@ object YoutubeInnertube {
         }.getOrNull()
         val leg = YoutubeLeg(
             label = "player ${client.label}",
-            url = "youtubei/v1/player",
+            url = "${client.host}/youtubei/v1/player",
             http = status,
             bytes = bytes,
             facts = when {
@@ -291,14 +387,20 @@ object YoutubeInnertube {
     suspend fun player(videoId: String, readout: YoutubeReadout? = null): YtPlayerInfo? =
         withContext(Dispatchers.IO) {
             val answers = ArrayList<YtPlayerInfo>()
+            var audioLabel: String? = null
             for (client in clients()) {
                 val (info, leg) = ask(client, videoId)
                 readout?.legs?.add(leg)
                 if (info == null) continue
                 answers += info
+                if (audioLabel == null && info.audio != null) audioLabel = client.label
                 if (answers.any { it.audio != null } && answers.any { it.description.isNotBlank() }) break
             }
-            combine(answers)
+            val combined = combine(answers)
+            if (combined?.audio != null && audioLabel != null) {
+                readout?.audioLeg = "ladder $audioLabel"
+            }
+            combined
         }
 }
 
@@ -540,6 +642,13 @@ sealed interface YoutubeImportState {
     /** The audio is coming down: bytes so far of the whole (0 total = unstated). */
     data class Downloading(val doneBytes: Long, val totalBytes: Long) : YoutubeImportState
 
+    /**
+     * No ladder rung offered audio: the video's own player is being asked in
+     * a WebView page the dialog shows (see YoutubeWebAudioSession) — the
+     * fallback for a YouTube that will only deal with a real player session.
+     */
+    data object FetchingWebAudio : YoutubeImportState
+
     /** Cutting song [done] of [total]; [currentTitle] is the song being cut now. */
     data class Cutting(val done: Int, val total: Int, val currentTitle: String) : YoutubeImportState
 
@@ -621,12 +730,25 @@ internal fun isCatalogMatch(
  * order. Every stop along the way is a stated state — no cuts marked, an
  * audio YouTube won't hand over, a song that won't cut — never a silent
  * empty result.
+ *
+ * Where the audio comes from, in order: a ladder rung's direct offer
+ * ([YoutubeInnertube]); when no rung offers any — YouTube increasingly
+ * reserves playback for real player sessions, and states a raw client's
+ * request UNPLAYABLE (readout, 2026-12-02) — the WebView leg
+ * ([YoutubeWebAudioSession]): the video's own player in a page the dialog
+ * shows, and the audio that player itself receives.
  */
 class YoutubeImportSession(private val context: Context, private val videoId: String) {
     val state = MutableStateFlow<YoutubeImportState>(YoutubeImportState.Reading)
 
     /** What the read actually met, leg by leg — the dialog's Read details shows it on a failure. */
     val readout = YoutubeReadout(videoId)
+
+    /**
+     * The WebView audio leg, while it runs (null otherwise): the dialog
+     * shows its page when the state is [YoutubeImportState.FetchingWebAudio].
+     */
+    val webAudio = MutableStateFlow<YoutubeWebAudioSession?>(null)
     private val cancelled = AtomicBoolean(false)
     private var job: Job? = null
 
@@ -639,6 +761,7 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
     fun cancel() {
         cancelled.set(true)
         YoutubeDownload.activeCall.get()?.cancel()
+        webAudio.value?.cancel()
     }
 
     private suspend fun run() {
@@ -672,32 +795,64 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
             state.value = YoutubeImportState.Failed(YoutubeFailure.NoTracklist(title))
             return
         }
-        val audio = info?.audio
-        if (audio == null) {
-            val detail = when {
-                info == null -> "the video's page did not answer"
-                info.cipherOnly -> "every audio it offered is signature-locked"
-                info.playability.isNotBlank() && info.playability != "OK" ->
-                    "YouTube states this video as ${info.playability.lowercase().replace('_', ' ')}"
-                else -> "no downloadable audio was offered"
-            }
-            state.value = YoutubeImportState.Failed(YoutubeFailure.AudioUnavailable(detail))
-            return
-        }
+        // The audio, whole, in one file, and the mime the split cuts it as.
+        // Two ways in: a ladder rung's direct offer, downloaded as before;
+        // or — when no rung offered audio — the WebView leg: the video's own
+        // player in a page the dialog shows, handing over the file it
+        // assembled from the player's own stream (see YoutubeWebAudio). The
+        // cuts gate above has already run: a video with no tracklist never
+        // reaches either way in.
         val dir = File(context.cacheDir, "youtube-import").apply { mkdirs() }
-        val part = File(dir, "$videoId-${audio.itag}.part")
-        state.value = YoutubeImportState.Downloading(part.length(), audio.contentLength)
-        val ok = withContext(Dispatchers.IO) {
-            YoutubeDownload.download(audio.url, part, audio.contentLength, cancelled) { done, total ->
-                state.value = YoutubeImportState.Downloading(done, total)
+        var source: File? = null
+        var sourceMime = ""
+        val ladderAudio = info?.audio
+        if (ladderAudio != null) {
+            val part = File(dir, "$videoId-${ladderAudio.itag}.part")
+            state.value = YoutubeImportState.Downloading(part.length(), ladderAudio.contentLength)
+            val ok = withContext(Dispatchers.IO) {
+                YoutubeDownload.download(ladderAudio.url, part, ladderAudio.contentLength, cancelled) { done, total ->
+                    state.value = YoutubeImportState.Downloading(done, total)
+                }
             }
+            if (!ok) {
+                state.value = YoutubeImportState.Failed(
+                    if (cancelled.get()) YoutubeFailure.Cancelled else YoutubeFailure.DownloadFailed,
+                )
+                return
+            }
+            source = part
+            sourceMime = ladderAudio.mimeType
+        } else {
+            if (cancelled.get()) {
+                state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
+                return
+            }
+            val web = YoutubeWebAudioSession(context, videoId, readout)
+            webAudio.value = web
+            state.value = YoutubeImportState.FetchingWebAudio
+            val got = web.run()
+            if (cancelled.get()) {
+                state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
+                return
+            }
+            if (got == null) {
+                val ladderDetail = when {
+                    info == null -> "the video's page did not answer"
+                    info.cipherOnly -> "every audio it offered is signature-locked"
+                    info.playability.isNotBlank() && info.playability != "OK" ->
+                        "YouTube states this video as ${info.playability.lowercase().replace('_', ' ')}"
+                    else -> "no downloadable audio was offered"
+                }
+                state.value = YoutubeImportState.Failed(
+                    YoutubeFailure.AudioUnavailable("$ladderDetail; ${web.failureDetail}"),
+                )
+                return
+            }
+            source = got.file
+            sourceMime = got.mimeType
         }
-        if (!ok) {
-            state.value = YoutubeImportState.Failed(
-                if (cancelled.get()) YoutubeFailure.Cancelled else YoutubeFailure.DownloadFailed,
-            )
-            return
-        }
+        val sourceFile = source!!
+        val sourceExt = YoutubeSplit.extForMime(sourceMime)
         // The audio is whole: cut every song out of it (to temp files — nothing
         // is published yet; which cuts land as files is the match's decision).
         val album = title.ifBlank { "YouTube video" }
@@ -706,8 +861,8 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
         for ((i, seg) in segments.withIndex()) {
             if (cancelled.get()) break
             state.value = YoutubeImportState.Cutting(cuts.size + missed.size, segments.size, seg.title)
-            val cutFile = File(dir, "$videoId-${i + 1}.${audio.ext}")
-            val ok = withContext(Dispatchers.IO) { YoutubeSplit.cut(part, seg, audio.mimeType, cutFile) }
+            val cutFile = File(dir, "$videoId-${i + 1}.$sourceExt")
+            val ok = withContext(Dispatchers.IO) { YoutubeSplit.cut(sourceFile, seg, sourceMime, cutFile) }
             if (ok) cuts[i] = cutFile else {
                 cutFile.delete()
                 missed += seg.title
@@ -761,7 +916,7 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
                 cutFile.delete()
             } else {
                 val track = withContext(Dispatchers.IO) {
-                    YoutubeSplit.publish(context, cutFile, seg, album, i + 1, audio.mimeType)
+                    YoutubeSplit.publish(context, cutFile, seg, album, i + 1, sourceMime)
                 }
                 cutFile.delete()
                 if (track != null) {
