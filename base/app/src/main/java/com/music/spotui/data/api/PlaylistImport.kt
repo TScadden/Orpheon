@@ -71,7 +71,7 @@ object PlaylistLinks {
             return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
         }
         if (host == "youtube.com" || host.endsWith(".youtube.com")) {
-            if (path.firstOrNull() == "watch") {
+            if (path.firstOrNull()?.substringBefore('?') == "watch") {
                 val query = s.substringAfter('?', "").substringBefore('#')
                 val id = query.split('&').firstOrNull { it.startsWith("v=") }?.substring(2).orEmpty()
                 return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
