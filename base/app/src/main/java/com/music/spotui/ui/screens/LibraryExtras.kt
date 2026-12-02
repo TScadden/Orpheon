@@ -99,6 +99,7 @@ import com.bumptech.glide.integration.compose.placeholder
 import com.music.spotui.data.api.LibraryEdits
 import com.music.spotui.data.api.LibraryFolders
 import com.music.spotui.data.api.Response
+import com.music.spotui.data.api.PlaylistCreation
 import com.music.spotui.data.api.SpotifySync
 import com.music.spotui.data.entity.LibraryEntry
 import com.music.spotui.data.api.PlaylistImport
@@ -704,8 +705,7 @@ fun LibraryCreateSheet(navController: NavController, onDismiss: () -> Unit, onLi
     when (asking) {
         "playlist" -> NameDialog(stringResource(R.string.lbl_playlist_create), context.getString(R.string.my_playlist),
             stringResource(R.string.lbl_create), onDismiss = onDismiss) { name ->
-            // The row shows in the library at once; SpotifySync takes it back if Spotify refuses.
-            SpotifySync.createPlaylistWithTrack(context, name, "")
+            PlaylistCreation.create(context, name)
             onDismiss()
         }
         "folder" -> NameDialog(stringResource(R.string.lbl_folder), context.getString(R.string.lbl_folder_default),
@@ -874,11 +874,11 @@ fun FolderScreen(navController: NavController, uri: String, initialName: String)
         },
         dismissButton = { androidx.compose.material3.TextButton(onClick = { deletingFolder = false }) { Text(stringResource(R.string.action_cancel_label), color = AppText) } },
     )
-    // A Spotify playlist created straight inside this folder.
+    // A playlist created straight inside this folder.
     if (newPlaylist) NameDialog(stringResource(R.string.lbl_playlist_create), context.getString(R.string.my_playlist),
         stringResource(R.string.lbl_create), onDismiss = { newPlaylist = false }) { playlistName ->
         newPlaylist = false
-        SpotifySync.createPlaylistWithTrack(context, playlistName, "", folderUri = uri)
+        PlaylistCreation.create(context, playlistName, folderUri = uri)
     }
     if (renaming) NameDialog(stringResource(R.string.lbl_folder_rename), name, stringResource(R.string.local_rename),
         onDismiss = { renaming = false }) { newName ->
