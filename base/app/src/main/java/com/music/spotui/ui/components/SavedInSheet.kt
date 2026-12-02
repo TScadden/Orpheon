@@ -62,6 +62,7 @@ import com.bumptech.glide.integration.compose.GlideImage
 import com.bumptech.glide.integration.compose.placeholder
 import app.myspoti.engine.R
 import androidx.compose.ui.res.pluralStringResource
+import com.music.spotui.data.api.PlaylistCreation
 import com.music.spotui.data.api.SpotifySync
 import com.music.spotui.data.entity.SongsModel
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +73,8 @@ private val SpotifyGreen: Color get() = com.music.spotui.ui.theme.AppAccent
 /**
  * Spotify's "Saved in" sheet: Liked Songs plus every user playlist, each row
  * toggling the track in/out of it (mirrored to the real Spotify account), and a
- * stringResource(R.string.lbl_new_playlist) action that creates one on Spotify with the track in it.
+ * stringResource(R.string.lbl_new_playlist) action that creates one with the track in it
+ * (through [PlaylistCreation]: the account's while signed in, this phone's own otherwise).
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalGlideComposeApi::class)
 @Composable
@@ -105,7 +107,7 @@ fun SavedInSheet(
         val name = newName.trim().ifBlank { context.getString(R.string.my_playlist) }
         creating = false
         newName = ""
-        SpotifySync.createPlaylistWithTrack(context, name, song.spotifyTrackId, folderUri = folder?.first)
+        PlaylistCreation.create(context, name, song = song, folderUri = folder?.first)
         onDismiss()
     }
 

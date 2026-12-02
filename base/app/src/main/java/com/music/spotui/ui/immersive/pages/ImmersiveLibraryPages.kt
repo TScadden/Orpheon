@@ -43,6 +43,7 @@ import app.myspoti.engine.R
 import com.music.spotui.data.api.LibraryEdits
 import com.music.spotui.data.api.LibraryFolders
 import com.music.spotui.data.api.Response
+import com.music.spotui.data.api.PlaylistCreation
 import com.music.spotui.data.api.SpotifySync
 import com.music.spotui.data.entity.LibraryEntry
 import com.music.spotui.data.local.LibraryOrder
@@ -121,13 +122,13 @@ fun ImmersiveFolderScreen(navController: NavController, uri: String, initialName
             }
         },
     )
-    // A Spotify playlist created straight inside this folder.
+    // A playlist created straight inside this folder.
     if (newPlaylist) ImmersiveNameDialog(
         stringResource(R.string.lbl_playlist_create), context.getString(R.string.my_playlist),
         stringResource(R.string.lbl_create), onDismiss = { newPlaylist = false },
     ) { playlistName ->
         newPlaylist = false
-        SpotifySync.createPlaylistWithTrack(context, playlistName, "", folderUri = uri)
+        PlaylistCreation.create(context, playlistName, folderUri = uri)
     }
     if (renaming) ImmersiveNameDialog(
         stringResource(R.string.lbl_folder_rename), name, stringResource(R.string.local_rename),
