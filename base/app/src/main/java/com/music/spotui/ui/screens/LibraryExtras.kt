@@ -517,6 +517,8 @@ private fun YoutubeImportDialog(
     val state by session.state.collectAsState()
     val done = state as? com.music.spotui.data.api.YoutubeImportState.Done
     val failed = state as? com.music.spotui.data.api.YoutubeImportState.Failed
+    /** The read's leg-by-leg facts on screen (the Read details affordance), when asked for. */
+    var showReadDetails by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onClose,
         containerColor = SheetColor,
@@ -563,8 +565,16 @@ private fun YoutubeImportDialog(
                             )
                         }
                     }
-                    is com.music.spotui.data.api.YoutubeImportState.Failed ->
+                    is com.music.spotui.data.api.YoutubeImportState.Failed -> {
                         Text(youtubeFailureText(s.failure), color = AppText, fontSize = 14.sp)
+                        // What the read actually met, leg by leg (see
+                        // YoutubeReadout): the diagnosis that travels with a
+                        // refusal, copyable — never a guessed-at cause.
+                        TextButton(
+                            onClick = { showReadDetails = true },
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text(stringResource(R.string.import_read_details), color = Green, fontSize = 13.sp) }
+                    }
                 }
                 if (done == null && failed == null) {
                     val progress: Float? = when (val s = state) {
@@ -605,6 +615,30 @@ private fun YoutubeImportDialog(
             }
         },
     )
+    // The read's facts, on request: the same copyable readout the Amazon read
+    // shows for its failures (see AmazonReadout).
+    if (showReadDetails) {
+        AlertDialog(
+            onDismissRequest = { showReadDetails = false },
+            containerColor = SheetColor,
+            title = { Text(stringResource(R.string.import_read_details), color = AppText) },
+            text = {
+                SelectionContainer {
+                    Text(
+                        session.readout.text(),
+                        color = AppText, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showReadDetails = false }) {
+                    Text(stringResource(R.string.lbl_close), color = Green)
+                }
+            },
+        )
+    }
 }
 
 /** A YouTube import refusal in plain words, from the failure itself. */

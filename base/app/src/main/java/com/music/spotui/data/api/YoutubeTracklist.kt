@@ -63,18 +63,24 @@ object YoutubeTracklist {
      * Raw chapters → the songs: unstated ends take the next chapter's start (the
      * last takes the video's end), then names are cleaned and non-songs dropped
      * (under [MIN_SEGMENT_MS], or untitled — a "<Untitled Chapter 1>" intro).
+     * A [durationMs] of 0 means the video's length was never stated: ends are
+     * then left unclamped (the last song runs one chapter-span past its start)
+     * instead of every segment collapsing to zero length — a reading must not
+     * be destroyed by a fact it never depended on.
      */
     fun fromChapters(raw: List<YtRawChapter>, durationMs: Long): List<YtSegment> {
         val sorted = raw.filter { it.startMs >= 0 }.sortedBy { it.startMs }
+        val cap = if (durationMs > 0) durationMs else Long.MAX_VALUE
         return sorted.mapIndexedNotNull { i, c ->
             val end = when {
                 c.endMs > c.startMs -> c.endMs
                 i + 1 < sorted.size -> sorted[i + 1].startMs
-                else -> durationMs
+                durationMs > 0 -> durationMs
+                else -> c.startMs + (if (i > 0) sorted[i].startMs - sorted[i - 1].startMs else 240_000L)
             }
             val (title, artist) = cleanChapterName(c.title)
             if (end - c.startMs < MIN_SEGMENT_MS || !isSongTitle(title)) null
-            else YtSegment(c.startMs, minOf(end, durationMs), title, artist)
+            else YtSegment(c.startMs, minOf(end, cap), title, artist)
         }
     }
 
@@ -117,15 +123,17 @@ object YoutubeTracklist {
             lines += Line(start, end, rest.trim())
         }
         val sorted = lines.distinctBy { it.startMs }.sortedBy { it.startMs }
+        val cap = if (durationMs > 0) durationMs else Long.MAX_VALUE
         return sorted.mapIndexedNotNull { i, l ->
             val end = when {
                 l.endMs > l.startMs -> l.endMs
                 i + 1 < sorted.size -> sorted[i + 1].startMs
-                else -> durationMs
+                durationMs > 0 -> durationMs
+                else -> l.startMs + (if (i > 0) sorted[i].startMs - sorted[i - 1].startMs else 240_000L)
             }
             val (title, artist) = splitTitleArtist(l.name)
             if (end - l.startMs < MIN_SEGMENT_MS || !isSongTitle(title)) null
-            else YtSegment(l.startMs, minOf(end, durationMs), title, artist)
+            else YtSegment(l.startMs, minOf(end, cap), title, artist)
         }
     }
 
