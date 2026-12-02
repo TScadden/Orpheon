@@ -64,20 +64,22 @@ object PlaylistLinks {
         }
         // A single YouTube video: youtu.be/<id>, or a watch page on any YouTube
         // host (www / m / music). The video id is the whole address of the thing.
+        // ([seg] counts the host as its first element; [path] is what follows it.)
+        val path = seg.drop(1)
         if (host == "youtu.be") {
-            val id = seg.firstOrNull()?.substringBefore('?')?.substringBefore('#').orEmpty()
+            val id = path.firstOrNull()?.substringBefore('?')?.substringBefore('#').orEmpty()
             return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
         }
         if (host == "youtube.com" || host.endsWith(".youtube.com")) {
-            if (seg.firstOrNull() == "watch") {
+            if (path.firstOrNull() == "watch") {
                 val query = s.substringAfter('?', "").substringBefore('#')
                 val id = query.split('&').firstOrNull { it.startsWith("v=") }?.substring(2).orEmpty()
                 return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
             }
             // youtube.com/shorts/<id> is one video too (a short is rarely a
             // compilation, but the tracklist read decides that honestly).
-            if (seg.firstOrNull() == "shorts" || seg.firstOrNull() == "embed" || seg.firstOrNull() == "live") {
-                val id = seg.getOrNull(1)?.substringBefore('?')?.substringBefore('#').orEmpty()
+            if (path.firstOrNull() == "shorts" || path.firstOrNull() == "embed" || path.firstOrNull() == "live") {
+                val id = path.getOrNull(1)?.substringBefore('?')?.substringBefore('#').orEmpty()
                 return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
             }
         }
