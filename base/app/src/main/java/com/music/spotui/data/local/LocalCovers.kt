@@ -1,6 +1,7 @@
 package com.music.spotui.data.local
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +29,13 @@ import java.util.concurrent.ConcurrentHashMap
  * scan, a file's own art is assumed present, exactly as it behaved before covers
  * existed. Lent art is a display-time fallback only: it lives in memory, is relearned
  * by every scan, and is never written into this store.
+ *
+ * "Has art" means the art's bytes actually decode into an image ([artDecodes]) —
+ * never merely that the address opens a stream. MediaStore hands back streams that
+ * open fine and carry no image at all (empty, or undecodable) for albums it has no
+ * art for; trusting the open alone stranded every file of Tyson's "Laroi unreleased"
+ * album on a placeholder while the album's set cover sat unused (the v23/v24 fixes
+ * missed exactly this; convicted by the v25 Art debug sheet, fixed in v40).
  */
 object LocalCovers {
     private const val VERSION = 1
@@ -45,7 +53,7 @@ object LocalCovers {
 
     @Volatile private var loaded = false
 
-    /** MediaStore album-art address → whether art actually came back for it (scan-learned). */
+    /** Album-art address → whether its bytes decode into an image (scan-learned, decode-verified). */
     private val artPresence = ConcurrentHashMap<String, Boolean>()
 
     /** [albumKey] → the art the album lends its artless files (scan-learned, never saved). */
@@ -82,8 +90,63 @@ object LocalCovers {
         artPresence[artUri] = exists
     }
 
-    /** Whether the file's own art is there; unknown reads as present (the pre-cover behaviour). */
+    /**
+     * Whether the file's own art is there AND displayable — its bytes decoded into
+     * an image when the scan learned the verdict; unknown reads as present (the
+     * pre-cover behaviour).
+     */
     fun ownArtExists(artUri: String): Boolean = artPresence[artUri] ?: true
+
+    /**
+     * Whether the art at [artUri] is a real, displayable image: its bytes must
+     * decode, not merely stream. The verdict is cached per address in the same
+     * store [noteArtPresence] writes, so the [LocalMusic] scan pays one decode per
+     * distinct address and resolution never re-decodes. Art the app cannot read
+     * locally (a remote address) keeps the benefit of the doubt, as unknown art
+     * always has; a local address that will not open, opens empty, or opens into
+     * undecodable bytes counts as NO art, and the chain falls through exactly as
+     * it does for a missing file.
+     */
+    fun artDecodes(context: Context, artUri: Uri): Boolean {
+        val key = artUri.toString()
+        artPresence[key]?.let { return it }
+        val ok = probeArt(context, artUri)
+        artPresence[key] = ok
+        return ok
+    }
+
+    private fun probeArt(context: Context, artUri: Uri): Boolean {
+        val bytes = runCatching {
+            when (artUri.scheme) {
+                "content", "file", "android.resource" ->
+                    context.contentResolver.openInputStream(artUri)?.use { it.readBytes() }
+                null, "" ->
+                    artUri.path?.let { path -> File(path).inputStream().use { it.readBytes() } }
+                // Not readable locally (remote art): unverifiable here, trusted as before.
+                else -> return true
+            }
+        }.getOrNull() ?: return false
+        return bytesDecodeAsImage(bytes)
+    }
+
+    /**
+     * Whether [bytes] decode into an image: a header naming real dimensions, then
+     * a sampled decode that actually produces a bitmap. Either failing means the
+     * bytes are not a displayable picture, however willingly they streamed.
+     */
+    internal fun bytesDecodeAsImage(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 128 && bounds.outHeight / (sample * 2) >= 128) sample *= 2
+        val bitmap = runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull() ?: return false
+        bitmap.recycle()
+        return true
+    }
 
     /** The song cover's path for the file at [uri], when the user set one. */
     fun songCover(uri: String): String? {

@@ -116,15 +116,15 @@ object LocalMusic {
         }
         // Which of these albums MediaStore actually has art for: the cover chain
         // (LocalCovers) stands an album's cover in only where a file's own art is absent.
+        // The verdict is decode-verified (LocalCovers.artDecodes): MediaStore can hand
+        // back a stream that opens and carries no image, and trusting the open alone
+        // stranded whole albums on placeholders (v40).
         LocalCovers.init(context)
         val seenArt = HashSet<String>()
         for (t in out) {
             val art = t.artUri.toString()
             if (seenArt.add(art)) {
-                val exists = runCatching {
-                    context.contentResolver.openInputStream(t.artUri)?.use { true } ?: false
-                }.getOrDefault(false)
-                LocalCovers.noteArtPresence(art, exists)
+                LocalCovers.noteArtPresence(art, LocalCovers.artDecodes(context, t.artUri))
             }
         }
         // The names the user gave files inside the app win over the files' tags,
