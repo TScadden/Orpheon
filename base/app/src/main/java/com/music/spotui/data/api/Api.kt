@@ -1036,8 +1036,12 @@ class Api constructor(
      * instead — every such row would otherwise share the one id of "track:" — and its
      * play query is the plain title-and-artist text [SongPlayer.buildSpotifyPlayQuery]
      * makes of a blank id, until a completion pass gives it a key.
+     *
+     * Public for the YouTube import (YoutubeImportSession): a segment the catalog
+     * matched becomes a playlist row through this very builder, so its row is the
+     * real catalog song exactly as an imported playlist's row is.
      */
-    private fun importedSongOf(s: ImportedSong): SongsModel = SongsModel(
+    fun importedSongOf(s: ImportedSong): SongsModel = SongsModel(
         id = stableId("track:" + s.playId.ifBlank { "row:${s.key}" }),
         title = s.title.take(128),
         album = s.album,

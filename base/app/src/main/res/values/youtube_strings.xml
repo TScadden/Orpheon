@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The YouTube import: a converter that splits a playlist video into its songs. -->
+    <string name="youtube_import_title">Convert a YouTube video</string>
+    <string name="youtube_import_reading">Reading the video…</string>
+    <string name="youtube_import_downloading">Downloading the video\'s audio… %1$d%%</string>
+    <string name="youtube_import_downloading_unknown">Downloading the video\'s audio…</string>
+    <string name="youtube_import_cutting">Cutting the songs… %1$d of %2$d — %3$s</string>
+    <string name="youtube_import_matching">Looking up the real songs…</string>
+    <string name="youtube_import_split">%1$d found as real songs, %2$d saved as cuts from the video.</string>
+    <string name="youtube_import_done">Made the playlist “%1$s” with all %2$d songs.</string>
+    <string name="youtube_import_done_partial">Made the playlist “%1$s” with %2$d of %3$d songs.</string>
+    <string name="youtube_import_missed">Couldn\'t be cut: %1$s</string>
+    <string name="youtube_import_open">Open playlist</string>
+    <string name="youtube_import_no_cuts">This video doesn\'t have song cuts marked, so there\'s nothing to split. Paste a playlist video with chapters or a timestamp list in its description.</string>
+    <string name="youtube_import_unreachable">Couldn\'t reach YouTube. Check the link and your connection.</string>
+    <string name="youtube_import_audio_unavailable">YouTube didn\'t hand over this video\'s audio (%1$s), so there\'s nothing to convert.</string>
+    <string name="youtube_import_download_failed">The download stopped partway. Try again — it picks up where it left off.</string>
+    <string name="youtube_import_nothing_cut">The audio downloaded, but none of the songs could be cut from it.</string>
+    <string name="youtube_import_cancelled">Cancelled — nothing was kept.</string>
+</resources>
