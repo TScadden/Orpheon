@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -21,6 +22,52 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+/** One leg of a YouTube read, as it actually went: what was asked, what came back. */
+data class YoutubeLeg(
+    val label: String,
+    val url: String,
+    val http: Int?,
+    val bytes: Int,
+    val facts: String,
+)
+
+/**
+ * The facts of one video read, kept so a refusal can say what YouTube actually
+ * answered — per leg: the client or page asked, its HTTP status, its size, and
+ * what it carried (videoDetails, a description, chapters) — instead of the
+ * import guessing at a cause. The Amazon read's readout ([AmazonReadout]) is
+ * the model; the YouTube dialog's Read details shows this on a failure.
+ */
+class YoutubeReadout(val videoId: String) {
+    val legs = ArrayList<YoutubeLeg>()
+    var videoTitle: String = ""
+    var durationMs: Long = 0L
+    /** Chapters the page legs parsed, before cleaning. */
+    var chaptersParsed: Int = 0
+    /** Songs the chapter reading names after cleaning. */
+    var chapterSegments: Int = 0
+    /** Songs the description's timestamp list names. */
+    var descriptionSegments: Int = 0
+    /** Songs the two readings merged into (0 = the no-cuts refusal). */
+    var mergedSegments: Int = 0
+
+    fun text(): String = buildString {
+        appendLine("YOUTUBE READ")
+        appendLine("video: $videoId")
+        legs.forEach { leg ->
+            appendLine(
+                "${leg.label}: ${leg.url} -> http ${leg.http?.toString() ?: "none"}, " +
+                    "${leg.bytes} bytes — ${leg.facts}",
+            )
+        }
+        appendLine("title: ${videoTitle.ifBlank { "(none)" }}")
+        appendLine("duration: ${if (durationMs > 0) "${durationMs / 1000}s" else "unknown"}")
+        appendLine("chapters parsed: $chaptersParsed ($chapterSegments songs after cleaning)")
+        appendLine("description songs: $descriptionSegments")
+        appendLine("merged tracklist: $mergedSegments songs")
+    }.trimEnd()
+}
 
 /** One audio format a player answer offers, directly downloadable (no deciphering needed). */
 data class YtAudioFormat(
@@ -46,15 +93,31 @@ data class YtPlayerInfo(
     val playability: String,
     /** Formats existed but every audio one needed its signature deciphered — stated, not worked around. */
     val cipherOnly: Boolean,
+    /** The answer carried a videoDetails object at all (some clients answer without one). */
+    val hasVideoDetails: Boolean = false,
 )
 
 /**
  * Asking YouTube about one video, from the app, with no account: the public
  * `youtubei` player endpoint the platform's own clients use. A small ladder of
  * clients is tried in order (Android first — its answers carry directly
- * downloadable audio URLs; the web client's are signature-locked), and the
- * first answer that states the video's facts and the first that offers audio
- * are kept. This is the same endpoint family a store extension (YouTube Music
+ * downloadable audio URLs; the web clients' are signature-locked), and the
+ * answers are combined by [combine]: the first direct audio offered, and the
+ * fullest facts any rung stated.
+ *
+ * The ladder walks until it holds BOTH an audio offer and a description, or
+ * runs out of rungs: an answer that states the video but carries no
+ * description is a miss for the tracklist's sake, never the final word. That
+ * rule is the v38 fix. In v37 the first audio-bearing answer ended the walk
+ * and its description — whatever it held — was the only one the tracklist
+ * ever saw; the plain WEB client, whose player answer is the one proven to
+ * carry the full shortDescription (timestamp list included) even from a
+ * bot-walled address, was not on the ladder at all. Client answers vary
+ * wildly — from that same address the ANDROID rung answers an error body and
+ * ANDROID_VR a LOGIN_REQUIRED with no videoDetails at all — so no single
+ * rung may speak for the video.
+ *
+ * This is the same endpoint family a store extension (YouTube Music
  * Download Helper) already answers this app's downloads through on real
  * phones; from a datacenter address YouTube refuses most of the ladder, so
  * which rungs answer is a device question — the import's failure states say
@@ -98,6 +161,15 @@ object YoutubeInnertube {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
                 client("WEB_EMBEDDED_PLAYER", "1.20240111.01.00"),
             ),
+            // Last for audio (its formats are signature-locked), first-class for
+            // facts: this client's player answer carries the video's full
+            // description — the tracklist's raw material — even where the
+            // mobile clients are refused outright (captured 2026-12-02).
+            Client(
+                "WEB", "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                client("WEB", "2.20240111.09.00"),
+            ),
         )
     }
 
@@ -130,10 +202,12 @@ object YoutubeInnertube {
             },
             playability = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty(),
             cipherOnly = audio.isNotEmpty() && direct.isEmpty(),
+            hasVideoDetails = vd != null,
         )
     }
 
-    private fun ask(client: Client, videoId: String): YtPlayerInfo? {
+    /** One rung's answer (null when it offered nothing usable) and its readout leg. */
+    private fun ask(client: Client, videoId: String): Pair<YtPlayerInfo?, YoutubeLeg> {
         val context = JSONObject().put("client", client.clientJson)
         if (client.label == "WEB_EMBEDDED_PLAYER") {
             context.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com"))
@@ -149,84 +223,218 @@ object YoutubeInnertube {
             .header("Content-Type", "application/json")
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        return runCatching {
+        var status: Int? = null
+        var bytes = 0
+        val info = runCatching {
             http.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) null else parsePlayer(JSONObject(r.body.string()))
+                status = r.code
+                val text = r.body.string()
+                bytes = text.toByteArray(Charsets.UTF_8).size
+                if (!r.isSuccessful) null else parsePlayer(JSONObject(text))
             }
         }.getOrNull()
+        val leg = YoutubeLeg(
+            label = "player ${client.label}",
+            url = "youtubei/v1/player",
+            http = status,
+            bytes = bytes,
+            facts = when {
+                status == null -> "no answer (connection)"
+                info == null -> "no usable answer"
+                else -> "playability ${info.playability.ifBlank { "?" }}, " +
+                    "videoDetails ${if (info.hasVideoDetails) "yes" else "no"}, " +
+                    "shortDescription ${info.description.length} chars, audio " +
+                    when {
+                        info.audio != null -> "direct"
+                        info.cipherOnly -> "signature-locked only"
+                        else -> "none"
+                    }
+            },
+        )
+        return info to leg
     }
 
     /**
-     * The video's facts and, when any rung offers it, its audio. The ladder stops
-     * early once an answer carries both; a refusal on one rung (a bot wall, a
-     * region lock) never poisons the others. Null only when no rung answered at
-     * all — a connection problem, stated as such by the caller.
+     * The ladder's answers combined into the video's facts: the first direct
+     * audio offered (ladder order — the mobile clients' answers download
+     * cleanly, the web clients' are signature-locked), the first answer that
+     * states the video as the facts' base, and — across ALL answers — the
+     * longest description and the first stated duration. Pure: the read-path
+     * tests drive this with answers parsed from real captured responses,
+     * including rungs that answered with no videoDetails at all.
      */
-    suspend fun player(videoId: String): YtPlayerInfo? = withContext(Dispatchers.IO) {
-        var facts: YtPlayerInfo? = null
-        var last: YtPlayerInfo? = null
-        for (client in clients()) {
-            val info = ask(client, videoId) ?: continue
-            last = info
-            if (facts == null && info.title.isNotBlank()) facts = info
-            if (info.audio != null) {
-                val base = facts ?: info
-                return@withContext base.copy(
-                    audio = info.audio, playability = info.playability, cipherOnly = false,
-                    durationMs = if (base.durationMs > 0) base.durationMs else info.durationMs,
-                    description = base.description.ifBlank { info.description },
-                )
-            }
-        }
-        val base = facts ?: last ?: return@withContext null
-        base.copy(cipherOnly = base.cipherOnly || (last?.cipherOnly ?: false))
+    fun combine(answers: List<YtPlayerInfo>): YtPlayerInfo? {
+        if (answers.isEmpty()) return null
+        val audioAnswer = answers.firstOrNull { it.audio != null }
+        val facts = answers.firstOrNull { it.title.isNotBlank() } ?: audioAnswer ?: answers.last()
+        return YtPlayerInfo(
+            title = facts.title.ifBlank { audioAnswer?.title.orEmpty() },
+            channel = facts.channel.ifBlank { audioAnswer?.channel.orEmpty() },
+            durationMs = (listOf(facts) + answers).firstOrNull { it.durationMs > 0 }?.durationMs ?: 0L,
+            description = answers.maxByOrNull { it.description.length }?.description.orEmpty(),
+            audio = audioAnswer?.audio,
+            playability = audioAnswer?.playability?.ifBlank { facts.playability } ?: facts.playability,
+            cipherOnly = audioAnswer == null && answers.any { it.cipherOnly },
+            hasVideoDetails = facts.hasVideoDetails,
+        )
     }
+
+    /**
+     * The video's facts and, when any rung offers it, its audio. The ladder
+     * walks until it holds both an audio offer and a description, or runs out
+     * of rungs — an answered-but-empty rung is a miss, never the final word
+     * (see the object's doc). A refusal on one rung (a bot wall, a region
+     * lock) never poisons the others. Null only when no rung answered at
+     * all — a connection problem, stated as such by the caller. Every rung
+     * asked is recorded in [readout] when one is given.
+     */
+    suspend fun player(videoId: String, readout: YoutubeReadout? = null): YtPlayerInfo? =
+        withContext(Dispatchers.IO) {
+            val answers = ArrayList<YtPlayerInfo>()
+            for (client in clients()) {
+                val (info, leg) = ask(client, videoId)
+                readout?.legs?.add(leg)
+                if (info == null) continue
+                answers += info
+                if (answers.any { it.audio != null } && answers.any { it.description.isNotBlank() }) break
+            }
+            combine(answers)
+        }
 }
 
 /**
- * The watch page's own chapter list. The page carries its chapters as a
- * `macroMarkersListRenderer` inside its initial data; the extraction walks that
- * one renderer out of the page text (balanced braces) instead of parsing the
- * whole page. Any failure — the page refused, the renderer moved — reads as no
+ * The watch page's own chapter list. The DESKTOP page carries its chapters in
+ * an engagement panel as a `macroMarkersListRenderer` whose `contents` are
+ * `macroMarkersListItemRenderer` items (title as a simpleText, the start as a
+ * "4:13" timeDescription text — there is no startMillis on a chapter item;
+ * the page's only startMillis values belong to the heatmap entity). The
+ * extraction walks EVERY renderer occurrence out of the page text (balanced
+ * braces) instead of parsing the whole page: the first occurrence in a real
+ * page is a registration stub carrying no markers at all, and a parser that
+ * stops there — as v37's did, on top of expecting a `markersList.markers[].
+ * markerRenderer` shape the current page no longer serves, and fetching with
+ * a mobile user agent, which YouTube answers with the m.youtube.com shell
+ * (no markers renderer in it) or a /sorry wall — reads no chapters from any
+ * real page. Both shapes the walk accepts are pinned against a captured real
+ * desktop page in the read-path tests.
+ *
+ * The page is asked for as a desktop browser first (the variant that carries
+ * the panel), then as a mobile one; the first page that yields chapters ends
+ * the walk. Any failure — the page refused, the renderer moved — reads as no
  * chapters, and the description list carries the import (the merge decides).
+ * Every page asked for is recorded in the readout when one is given.
  */
 object YoutubeWatchPage {
     private val http by lazy { OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build() }
-    private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+    private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    private const val MOBILE_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
 
-    suspend fun fetchChapters(videoId: String): List<YtRawChapter> = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder().url("https://www.youtube.com/watch?v=$videoId")
-                .header("User-Agent", UA).header("Accept-Language", "en-US").build()
-            http.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) emptyList() else chaptersFromHtml(r.body.string())
+    private data class Page(val html: String, val status: Int, val bytes: Int, val finalUrl: String)
+
+    private fun fetch(videoId: String, ua: String): Page? = runCatching {
+        val req = Request.Builder().url("https://www.youtube.com/watch?v=$videoId")
+            .header("User-Agent", ua).header("Accept-Language", "en-US").build()
+        http.newCall(req).execute().use { r ->
+            val text = r.body.string()
+            Page(text, r.code, text.toByteArray(Charsets.UTF_8).size, r.request.url.toString())
+        }
+    }.getOrNull()
+
+    suspend fun fetchChapters(videoId: String, readout: YoutubeReadout? = null): List<YtRawChapter> =
+        withContext(Dispatchers.IO) {
+            for ((tag, ua) in listOf("desktop" to DESKTOP_UA, "mobile" to MOBILE_UA)) {
+                val page = fetch(videoId, ua)
+                val chapters = page?.let { chaptersFromHtml(it.html) }.orEmpty()
+                readout?.legs?.add(
+                    YoutubeLeg(
+                        label = "watch page ($tag)",
+                        url = "youtube.com/watch?v=$videoId",
+                        http = page?.status,
+                        bytes = page?.bytes ?: 0,
+                        facts = when {
+                            page == null -> "no answer (connection)"
+                            else -> "final url ${page.finalUrl}, " +
+                                "ytInitialData ${if (page.html.contains("ytInitialData")) "yes" else "no"}, " +
+                                "chapter renderers ${page.html.split("\"macroMarkersListRenderer\"").size - 1}, " +
+                                "chapters parsed ${chapters.size}"
+                        },
+                    ),
+                )
+                if (chapters.isNotEmpty()) return@withContext chapters
             }
-        }.getOrDefault(emptyList())
+            emptyList()
+        }
+
+    /**
+     * A page's HTML → its chapters. Pure: driven by tests against a captured
+     * real page. Every `macroMarkersListRenderer` occurrence is walked (the
+     * first is a stub with no markers); inside one, chapters are accepted in
+     * the current shape (`contents` items' `macroMarkersListItemRenderer`:
+     * title text + a timeDescription timestamp) and in the older shape
+     * (`markersList.markers` with `markerRenderer` / `startMillis`).
+     */
+    fun chaptersFromHtml(html: String): List<YtRawChapter> {
+        val out = ArrayList<YtRawChapter>()
+        var from = 0
+        while (true) {
+            val key = html.indexOf("\"macroMarkersListRenderer\"", from)
+            if (key < 0) break
+            from = key + 1
+            val obj = extractJsonObject(html, key) ?: continue
+            val root = runCatching { JSONObject(obj) }.getOrNull() ?: continue
+            collectMarkers(root, out)
+        }
+        return out.distinctBy { it.startMs }.sortedBy { it.startMs }
     }
 
-    /** A page's HTML → its chapters. Pure: driven by tests with a shaped page. */
-    fun chaptersFromHtml(html: String): List<YtRawChapter> {
-        val key = html.indexOf("\"macroMarkersListRenderer\"")
-        if (key < 0) return emptyList()
-        val obj = extractJsonObject(html, key) ?: return emptyList()
-        val markers = runCatching {
-            JSONObject(obj).optJSONObject("markersList")?.optJSONArray("markers")
-        }.getOrNull() ?: return emptyList()
-        val out = ArrayList<YtRawChapter>()
-        for (i in 0 until markers.length()) {
-            val m = markers.optJSONObject(i) ?: continue
-            val r = m.optJSONObject("markerRenderer") ?: m
-            val titleObj = r.optJSONObject("title")
-            val title = when {
-                titleObj == null -> r.optString("title")
-                titleObj.has("simpleText") -> titleObj.optString("simpleText")
-                else -> titleObj.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty()
+    /** Every chapter a renderer object holds, in either shape (see [chaptersFromHtml]). */
+    private fun collectMarkers(node: Any?, out: MutableList<YtRawChapter>) {
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("macroMarkersListItemRenderer")?.let { item ->
+                    chapterOf(item)?.let { out += it }
+                }
+                node.optJSONObject("markersList")?.optJSONArray("markers")?.let { markers ->
+                    for (i in 0 until markers.length()) {
+                        val m = markers.optJSONObject(i) ?: continue
+                        chapterOf(m.optJSONObject("markerRenderer") ?: m)?.let { out += it }
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) collectMarkers(node.opt(keys.next()), out)
             }
-            val start = r.optString("startMillis").toLongOrNull()
-                ?: r.optLong("startMillis", -1L).takeIf { it >= 0 } ?: continue
-            if (title.isNotBlank()) out += YtRawChapter(start, -1L, title)
+            is JSONArray -> for (i in 0 until node.length()) collectMarkers(node.opt(i), out)
         }
-        return out.sortedBy { it.startMs }
+    }
+
+    /** One marker object → its chapter: a title and a start, in whichever fields it carries them. */
+    private fun chapterOf(marker: JSONObject): YtRawChapter? {
+        val title = textOf(marker.opt("title"))?.trim().orEmpty()
+        if (title.isBlank()) return null
+        val start = marker.optString("startMillis").toLongOrNull()
+            ?: marker.optLong("startMillis", -1L).takeIf { it >= 0 }
+            ?: textOf(marker.opt("timeDescription"))?.let { timestampTextMs(it) }
+            ?: return null
+        return YtRawChapter(start, -1L, title)
+    }
+
+    /** A {simpleText} / {runs} / plain-string node → its text, or null when it carries none. */
+    private fun textOf(node: Any?): String? = when (node) {
+        is String -> node
+        is JSONObject -> node.optString("simpleText").ifBlank {
+            node.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty()
+        }.ifBlank { null }
+        else -> null
+    }
+
+    /** A "0:00" / "4:13" / "1:02:03" text → milliseconds, or null when it is not a time. */
+    fun timestampTextMs(text: String): Long? {
+        val parts = text.trim().split(":")
+        if (parts.size !in 2..3) return null
+        val nums = parts.map { it.toLongOrNull() ?: return null }
+        if (nums.any { it < 0 } || nums.drop(1).any { it >= 60 }) return null
+        return if (nums.size == 2) (nums[0] * 60 + nums[1]) * 1000
+        else ((nums[0] * 60 + nums[1]) * 60 + nums[2]) * 1000
     }
 
     /** The balanced `{…}` whose opening brace is the first one at or after [from]. */
@@ -416,6 +624,9 @@ internal fun isCatalogMatch(
  */
 class YoutubeImportSession(private val context: Context, private val videoId: String) {
     val state = MutableStateFlow<YoutubeImportState>(YoutubeImportState.Reading)
+
+    /** What the read actually met, leg by leg — the dialog's Read details shows it on a failure. */
+    val readout = YoutubeReadout(videoId)
     private val cancelled = AtomicBoolean(false)
     private var job: Job? = null
 
@@ -431,8 +642,8 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
     }
 
     private suspend fun run() {
-        val info = YoutubeInnertube.player(videoId)
-        val chapters = YoutubeWatchPage.fetchChapters(videoId)
+        val info = YoutubeInnertube.player(videoId, readout)
+        val chapters = YoutubeWatchPage.fetchChapters(videoId, readout)
         if (cancelled.get()) {
             state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
             return
@@ -448,6 +659,13 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
             else -> 0L
         }
         val segments = YoutubeTracklist.merge(chapters, info?.description.orEmpty(), durationMs)
+        readout.videoTitle = title
+        readout.durationMs = durationMs
+        readout.chaptersParsed = chapters.size
+        readout.chapterSegments = YoutubeTracklist.fromChapters(chapters, durationMs).size
+        readout.descriptionSegments =
+            YoutubeTracklist.fromDescription(info?.description.orEmpty(), durationMs).size
+        readout.mergedSegments = segments.size
         if (segments.isEmpty()) {
             // The gate, before any audio is acquired or downloaded: only
             // videos that mark their cuts can be split at all.

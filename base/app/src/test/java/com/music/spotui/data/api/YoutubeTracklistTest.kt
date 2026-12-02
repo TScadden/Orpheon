@@ -6,10 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The YouTube tracklist merge, pinned against two real videos' captured page data
+ * The YouTube tracklist merge, pinned against two real videos' song lists
  * (resources/youtube: the chapters YouTube states for each video and its full
- * description, captured 2026-12-01). The page reads that produce this data on a
- * phone are not provable here; everything from the two readings onward is.
+ * description, captured 2026-12-01 in yt-dlp's normalized form). The merge is
+ * what these tests own; the READS that produce its inputs on a phone — the
+ * player answers and the watch pages, in the app's own fetch shapes — are
+ * pinned separately in YoutubeReadPathTest against raw captures, after v37
+ * shipped with only this normalized view and its read returned an empty
+ * tracklist on a phone for a video with cuts.
  */
 class YoutubeTracklistTest {
 
