@@ -358,9 +358,69 @@ internal fun youtubePageWall(text: String): Boolean {
 internal fun youtubeEmbedUrl(videoId: String): String =
     "https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
 
-/** The page the leg falls back to when the embed page grows no player at all: the watch page, as v41 loaded. */
+/** The page the leg falls back to when the embed page will not serve: the watch page, as v41 loaded. */
 internal fun youtubeWatchUrl(videoId: String): String =
     "https://www.youtube.com/watch?v=$videoId"
+
+/**
+ * The origin the embed shell is served from. Since 2025 the embed player
+ * refuses a bare programmatic navigation — its request arrives with no
+ * acceptable Referer and the player answers Error 153 ("Video player
+ * configuration error"), as Tyson's phone showed on 2026-12-03. The
+ * Android embed libraries converged on this shape: a local HTML shell
+ * holding the iframe, loaded with this real https origin as its base, so
+ * the iframe's own request carries that origin as its Referer — and,
+ * being same-origin with the shell, the player document inside the
+ * iframe stays readable by the leg's scripts.
+ */
+internal const val YOUTUBE_EMBED_BASE_URL = "https://www.youtube.com"
+
+/** The local shell that carries the embed player: a full-frame iframe on the embed address, nothing else. */
+internal fun youtubeEmbedHtml(videoId: String): String =
+    "<!DOCTYPE html><html><head>" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">" +
+        "<style>html,body{margin:0;padding:0;height:100%;background:#000}" +
+        "iframe{position:absolute;top:0;left:0;width:100%;height:100%;border:0}</style>" +
+        "</head><body>" +
+        "<iframe id=\"ytplayer\" src=\"${youtubeEmbedUrl(videoId)}\" " +
+        "allow=\"autoplay; encrypted-media\" allowfullscreen></iframe>" +
+        "</body></html>"
+
+/**
+ * The embed player's configuration refusal, read off a page snapshot:
+ * YouTube's own error screen ("Video player configuration error",
+ * "Error 153"). Narrow on purpose, like the wall markers: a healthy
+ * embed carries neither line.
+ */
+internal fun youtubeEmbedConfigError(text: String): Boolean {
+    val t = text.lowercase()
+    return "video player configuration error" in t || "error 153" in t
+}
+
+/** Why the leg would leave the embed page for the watch page, if it would. */
+internal enum class EmbedSwitch { CONFIG_ERROR, NO_PLAYER }
+
+/**
+ * The embed page's verdict, from plain facts, so the decision is pinned
+ * by unit tests and the session only keeps the facts honest: a
+ * configuration error abandons the embed at once (the errored page still
+ * presents a player object, so the no-player rule alone would sit in
+ * STARTING against a player that will never play — v42's trap); a page
+ * that simply grows no player gets the give-up clock, as v42 ran it.
+ * Either way the switch is a page change inside the same leg — the
+ * budgets never reset.
+ */
+internal fun embedSwitch(
+    onEmbed: Boolean,
+    configError: Boolean,
+    playerGrew: Boolean,
+    msSinceLoad: Long,
+): EmbedSwitch? = when {
+    !onEmbed -> null
+    configError -> EmbedSwitch.CONFIG_ERROR
+    msSinceLoad >= YoutubeWebStages.EMBED_GIVE_UP_MS && !playerGrew -> EmbedSwitch.NO_PLAYER
+    else -> null
+}
 
 /**
  * The WebView leg's stages, as the dialog names them and the readout
@@ -471,6 +531,7 @@ internal fun parseResourceUrls(json: String?): List<String> {
 internal class YtWebJournal {
     var pageKind = "embed"
     var watchFallback = false
+    var embedOutcome = ""
     var pageLoadedMs: Long? = null
     var playbackVerifiedMs: Long? = null
     val playHooks = LinkedHashSet<String>()
@@ -489,7 +550,8 @@ internal class YtWebJournal {
 
     fun summary(outcome: String): String = buildString {
         append("page: $pageKind")
-        if (watchFallback) append(" (the embed page grew no player; fell back to the watch page)")
+        if (watchFallback) append(" (fell back to the watch page)")
+        append("; embed: ${embedOutcome.ifBlank { "not recorded" }}")
         append("; page loaded: ${pageLoadedMs?.let { "yes, at ${it / 1000}s" } ?: "never"}")
         append(
             "; playback: ${
@@ -518,50 +580,76 @@ internal class YtWebJournal {
     }
 }
 
+/**
+ * The documents the leg's scripts read, in order: the page's own, then
+ * the embed shell's iframe — the player lives in whichever holds it.
+ * The shell is served from the embed's own origin, so the iframe's
+ * document is same-origin and readable; on the watch page there is no
+ * iframe and the list is just the page itself.
+ */
+private const val YT_DOCS_JS = """
+    function docs(){var ds=[document];
+    try{var f=document.querySelector('iframe');
+    if(f&&f.contentDocument&&f.contentDocument!==document)ds.push(f.contentDocument);}catch(e){}
+    return ds;}
+    function wins(){var ws=[window];
+    try{var f=document.querySelector('iframe');
+    if(f&&f.contentWindow&&f.contentWindow!==window)ws.push(f.contentWindow);}catch(e){}
+    return ws;}
+"""
+
 /** The player's own response object, as JSON: its API first, the page's initial response behind it. */
 internal const val YT_PLAYER_RESPONSE_JS = """
-    (function(){try{var p=document.getElementById('movie_player');
-    if(p&&p.getPlayerResponse){return JSON.stringify(p.getPlayerResponse());}}catch(e){}
-    try{if(window.ytInitialPlayerResponse){return JSON.stringify(window.ytInitialPlayerResponse);}}catch(e){}
+    (function(){${YT_DOCS_JS}
+    var ds=docs();for(var i=0;i<ds.length;i++){try{var p=ds[i].getElementById('movie_player');
+    if(p&&p.getPlayerResponse){return JSON.stringify(p.getPlayerResponse());}}catch(e){}}
+    var ws=wins();for(var j=0;j<ws.length;j++){try{if(ws[j].ytInitialPlayerResponse){
+    return JSON.stringify(ws[j].ytInitialPlayerResponse);}}catch(e){}}
     return null;})()
 """
 
 /** Starts playback: the player's own API first, the video element behind it. Returns the hooks that fired. */
 internal const val YT_START_JS = """
-    (function(){var out=[];
-    try{var p=document.getElementById('movie_player');
+    (function(){${YT_DOCS_JS}var out=[];var ds=docs();
+    for(var i=0;i<ds.length;i++){try{var p=ds[i].getElementById('movie_player');
     if(p&&p.playVideo){p.playVideo();out.push('api');}}catch(e){}
-    try{var v=document.querySelector('video');
-    if(v&&v.paused){v.muted=true;v.play();out.push('video');}}catch(e){}
+    try{var v=ds[i].querySelector('video');
+    if(v&&v.paused){v.muted=true;v.play();out.push('video');}}catch(e){}}
     return out.join(',');})()
 """
 
 /** The player's state, sampled: the leg's proof of whether anything is playing, and of the page being alive at all. */
 internal const val YT_STATE_JS = """
-    (function(){var r={api:false,state:null,video:false,paused:true,t:0,rs:0};
-    try{var p=document.getElementById('movie_player');
+    (function(){${YT_DOCS_JS}var r={api:false,state:null,video:false,paused:true,t:0,rs:0};
+    var ds=docs();
+    for(var i=0;i<ds.length;i++){try{var p=ds[i].getElementById('movie_player');
     if(p&&p.getPlayerState){r.api=true;var s=p.getPlayerState();r.state=(typeof s==='number')?s:null;}}catch(e){}
-    try{var v=document.querySelector('video');
-    if(v){r.video=true;r.paused=!!v.paused;r.t=v.currentTime||0;r.rs=v.readyState||0;}}catch(e){}
+    try{var v=ds[i].querySelector('video');
+    if(v){r.video=true;r.paused=!!v.paused;if((v.currentTime||0)>r.t)r.t=v.currentTime||0;r.rs=v.readyState||0;}}catch(e){}}
     return JSON.stringify(r);})()
 """
 
 /** The page's resource log: every media address the page fetched — the service worker's fetches included. */
 internal const val YT_RESOURCE_URLS_JS = """
-    (function(){try{var es=performance.getEntriesByType('resource');var out=[];
-    for(var i=0;i<es.length;i++){var n=es[i].name;if(n&&n.indexOf('googlevideo.com')>-1)out.push(n);}
-    return JSON.stringify(out);}catch(e){return null;}})()
+    (function(){${YT_DOCS_JS}var out=[];var ws=wins();
+    for(var k=0;k<ws.length;k++){try{var es=ws[k].performance.getEntriesByType('resource');
+    for(var i=0;i<es.length;i++){var n=es[i].name;if(n&&n.indexOf('googlevideo.com')>-1)out.push(n);}}catch(e){}}
+    try{return JSON.stringify(out);}catch(e){return null;}})()
 """
 
 /** Widens the page's resource log before the player's fetches can roll it over. */
 internal const val YT_RAISE_BUFFER_JS = """
-    (function(){try{performance.setResourceTimingBufferSize(1000);}catch(e){}return null;})()
+    (function(){${YT_DOCS_JS}var ws=wins();
+    for(var i=0;i<ws.length;i++){try{ws[i].performance.setResourceTimingBufferSize(1000);}catch(e){}}
+    return null;})()
 """
 
-/** The page's visible text, sampled: the wall check reads it. */
+/** The page's visible text, sampled: the wall check and the embed error check read it. */
 internal const val YT_PAGE_PROBE_JS = """
-    (function(){var b='';try{b=(document.body&&document.body.innerText||'').slice(0,1500);}catch(e){}
-    return JSON.stringify({title:document.title||'',text:b});})()
+    (function(){${YT_DOCS_JS}var b='';var ds=docs();
+    for(var i=0;i<ds.length;i++){try{var t=(ds[i].body&&ds[i].body.innerText||'');
+    if(t){if(b)b+='\n';b+=t;}}catch(e){}}
+    return JSON.stringify({title:document.title||'',text:b.slice(0,1500)});})()
 """
 
 /**
@@ -588,6 +676,19 @@ internal const val YT_PAGE_PROBE_JS = """
  * a sub-budget per stage, the status line names the current stage, and
  * the journal ([YtWebJournal]) records where the wait went, so a stall
  * is convictable from one readout screenshot.
+ *
+ * v43 reshaped the embed load around what the phone reported next: the
+ * embed player itself refused with Error 153, YouTube's configuration
+ * error — since 2025 the embed demands an embedding request carrying a
+ * proper Referer, and a bare programmatic navigation arrives without
+ * one. The embed now loads through a local HTML shell served from the
+ * embed's own origin ([YOUTUBE_EMBED_BASE_URL]), so the iframe's request
+ * carries that Referer and the player document stays same-origin for
+ * the leg's scripts. And if the refusal still comes, it is detected
+ * from the page's own text and answered within seconds: the leg
+ * switches to the watch page — where playback is proven on Tyson's
+ * phone — with the same machinery and the same budget, and the journal
+ * records the embed's outcome as its own line.
  */
 @SuppressLint("SetJavaScriptEnabled")
 class YoutubeWebAudioSession(
@@ -746,7 +847,16 @@ class YoutubeWebAudioSession(
             withTimeoutOrNull(YoutubeWebStages.LOAD_BUDGET_MS) { loadGate?.await() }
         }
 
-        loadPage(youtubeEmbedUrl(videoId))
+        /** The embed, through its local shell served from the embed's own origin — see [YOUTUBE_EMBED_BASE_URL]. */
+        suspend fun loadShell() {
+            loadGate = CompletableDeferred()
+            webView.loadDataWithBaseURL(
+                YOUTUBE_EMBED_BASE_URL, youtubeEmbedHtml(videoId), "text/html", "utf-8", null,
+            )
+            withTimeoutOrNull(YoutubeWebStages.LOAD_BUDGET_MS) { loadGate?.await() }
+        }
+
+        loadShell()
         while (true) {
             if (cancelled.get()) {
                 phase = Phase.CANCELLED
@@ -765,7 +875,9 @@ class YoutubeWebAudioSession(
                 if (!pageLoaded) {
                     pageLoaded = true
                     pageLoadedAt = System.currentTimeMillis()
-                    journal.pageLoadedMs = pageLoadedAt - t0
+                    // The journal keeps the FIRST page's load; a page switch
+                    // restarts the per-page facts, not the leg's record.
+                    if (journal.pageLoadedMs == null) journal.pageLoadedMs = pageLoadedAt - t0
                 }
                 if (!bufferRaised) {
                     bufferRaised = true
@@ -787,15 +899,41 @@ class YoutubeWebAudioSession(
                         ?.forEach { journal.playHooks += it }
                 }
             }
-            // The embed page never grew a player (embedding refused, or the
-            // page shape moved): the watch page gets its chance, once.
-            if (!switchedToWatch && pageLoaded &&
-                System.currentTimeMillis() - pageLoadedAt >= YoutubeWebStages.EMBED_GIVE_UP_MS &&
-                (playerState == null || (!playerState.hasVideo && !playerState.hasApi))
-            ) {
+            // The page's visible text, sampled once per poll: the embed's
+            // configuration refusal and the wall check both read it.
+            val probeText = runJs(js, YT_PAGE_PROBE_JS, EVAL_TIMEOUT_MS)
+                ?.let { runCatching { JSONObject(it).optString("text") }.getOrNull() }
+                .orEmpty()
+            // Leaving the embed page, for either reason, is a page switch
+            // inside the same leg. A configuration error goes at once: the
+            // errored embed still presents a player object, so waiting for
+            // the no-player clock would sit in STARTING against a player
+            // that will never play — the v42 trap Tyson's screenshot
+            // convicted. A page that simply grows no player gets its
+            // give-up clock, as v42 ran it. The leg's budget never
+            // resets; only the per-page load facts do, so the watch page's
+            // stages start from its own load.
+            val switch = embedSwitch(
+                onEmbed = !switchedToWatch,
+                // A player already verified playing is not refused, whatever
+                // the page's text still carries: the refusal is terminal or
+                // it is nothing.
+                configError = youtubeEmbedConfigError(probeText) && !playbackVerified,
+                playerGrew = playerState != null && (playerState.hasVideo || playerState.hasApi),
+                msSinceLoad = if (pageLoadedAt > 0) System.currentTimeMillis() - pageLoadedAt else 0L,
+            )
+            if (switch != null) {
                 switchedToWatch = true
                 journal.pageKind = "watch"
                 journal.watchFallback = true
+                journal.embedOutcome = when (switch) {
+                    EmbedSwitch.CONFIG_ERROR ->
+                        "error 153 at ${(System.currentTimeMillis() - t0) / 1000}s → watch page"
+                    EmbedSwitch.NO_PLAYER ->
+                        "abandoned for no-player at ${YoutubeWebStages.EMBED_GIVE_UP_MS / 1000}s → watch page"
+                }
+                pageLoaded = false
+                pageLoadedAt = 0L
                 loadPage(youtubeWatchUrl(videoId))
                 continue
             }
@@ -913,9 +1051,7 @@ class YoutubeWebAudioSession(
             // budget: the page is on screen; the user clears it there, taps
             // Continue, and the leg reads once more before giving up.
             if (userRounds == 0) {
-                val probe = runJs(js, YT_PAGE_PROBE_JS, EVAL_TIMEOUT_MS)
-                val text = probe?.let { runCatching { JSONObject(it).optString("text") }.getOrNull() }.orEmpty()
-                if (youtubePageWall(text)) {
+                if (youtubePageWall(probeText)) {
                     phase = Phase.NEEDS_USER
                     refreshStage()
                     val gate = CompletableDeferred<Unit>().also { continueGate = it }
@@ -987,6 +1123,10 @@ class YoutubeWebAudioSession(
         journal.totalPieces = snapshot.size
         journal.interceptorPieces = snapshot.size - resourcePieces
         journal.resourcePieces = resourcePieces
+        // A leg that never left the embed page: its outcome is whether it loaded.
+        if (journal.embedOutcome.isBlank() && journal.pageKind == "embed") {
+            journal.embedOutcome = if (journal.pageLoadedMs != null) "loaded OK" else "never loaded"
+        }
         if (journal.endStage.isBlank()) journal.endStage = stage.name
         if (legStartedAt > 0) journal.elapsedMs = System.currentTimeMillis() - legStartedAt
         readout.legs += YoutubeLeg(
