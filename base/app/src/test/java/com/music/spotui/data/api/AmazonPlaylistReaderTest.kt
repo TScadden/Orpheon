@@ -218,41 +218,42 @@ class AmazonPlaylistReaderTest {
         assertEquals("https://m.media-amazon.com/images/I/51too.jpg", done.coverUrl)
     }
 
-    @Test fun collectionEndsOnlyAtTheTrueBottomNeverTheDeclaredTotalNorTheWindow() {
+    @Test fun collectionEndsOnlyWhenRevealsYieldNothingThroughTheQuietWindow() {
         // The declared total reached mid-list: NOT over (v29). The total is
         // advisory — it sizes the summary's "of M" and stops nothing — because
         // a misread total ended real collections: an incidental 10 read as an
         // 84-song playlist's total stopped the read the moment 10 were held.
-        assertFalse(CollectEnd().offer(added = 3, atBottom = false, declaredTotal = 10, collected = 10))
-        assertFalse(CollectEnd().offer(added = 0, atBottom = false, declaredTotal = 84, collected = 84))
-        // New rows at the bottom: not over.
-        assertFalse(CollectEnd().offer(added = 2, atBottom = true, declaredTotal = null, collected = 5))
-        // No new rows away from the bottom: not over, however often it repeats.
-        val mid = CollectEnd()
-        repeat(5) { assertFalse(mid.offer(added = 0, atBottom = false, declaredTotal = null, collected = 5)) }
-        // The true bottom repeating empty ends it — but only once the bottom has
-        // also stayed quiet for the whole lazy-load window. A chunk still loading
-        // shows the same empty bottom for a few passes, and ending there concluded
-        // collections inside the gap; the clock is driven by hand here.
+        assertFalse(CollectEnd().offer(added = 3, revealed = false, declaredTotal = 10, collected = 10))
+        assertFalse(CollectEnd().offer(added = 0, revealed = false, declaredTotal = 84, collected = 84))
+        // New rows from a reveal pass: not over.
+        assertFalse(CollectEnd().offer(added = 2, revealed = true, declaredTotal = null, collected = 5))
+        // Passes whose reveal found no row to work on are no evidence: no new
+        // rows on such a pass never ends it, however often it repeats.
+        val noTarget = CollectEnd()
+        repeat(5) { assertFalse(noTarget.offer(added = 0, revealed = false, declaredTotal = null, collected = 5)) }
+        // Reveal passes yielding nothing end it — but only once they have also
+        // stayed quiet for the whole lazy-load window. A chunk still loading
+        // shows the same empty reveal for a few passes, and ending there
+        // concluded collections inside the gap; the clock is driven by hand here.
         var t = 0L
         val end = CollectEnd(now = { t })
-        assertFalse(end.offer(added = 0, atBottom = true, declaredTotal = null, collected = 5))
-        t += 1_100; assertFalse(end.offer(added = 0, atBottom = true, declaredTotal = null, collected = 5))
-        t += 1_100; assertFalse(end.offer(added = 0, atBottom = true, declaredTotal = null, collected = 5))
-        // Three empty rests but only 2.2 s of quiet: not over.
-        t += 4_000; assertTrue(end.offer(added = 0, atBottom = true, declaredTotal = null, collected = 5))
-        // A fresh row at the bottom resets the empty rests and the quiet alike.
+        assertFalse(end.offer(added = 0, revealed = true, declaredTotal = null, collected = 5))
+        t += 1_100; assertFalse(end.offer(added = 0, revealed = true, declaredTotal = null, collected = 5))
+        t += 1_100; assertFalse(end.offer(added = 0, revealed = true, declaredTotal = null, collected = 5))
+        // Three empty reveals but only 2.2 s of quiet: not over.
+        t += 4_000; assertTrue(end.offer(added = 0, revealed = true, declaredTotal = null, collected = 5))
+        // A fresh row from a reveal resets the empty passes and the quiet alike.
         var t2 = 0L
         val reset = CollectEnd(now = { t2 })
-        assertFalse(reset.offer(added = 0, atBottom = true, declaredTotal = null, collected = 5))
-        t2 += 7_000; assertFalse(reset.offer(added = 1, atBottom = true, declaredTotal = null, collected = 6))
-        assertFalse(reset.offer(added = 0, atBottom = true, declaredTotal = null, collected = 6))
-        t2 += 1_100; assertFalse(reset.offer(added = 0, atBottom = true, declaredTotal = null, collected = 6))
-        t2 += 5_000; assertTrue(reset.offer(added = 0, atBottom = true, declaredTotal = null, collected = 6))
+        assertFalse(reset.offer(added = 0, revealed = true, declaredTotal = null, collected = 5))
+        t2 += 7_000; assertFalse(reset.offer(added = 1, revealed = true, declaredTotal = null, collected = 6))
+        assertFalse(reset.offer(added = 0, revealed = true, declaredTotal = null, collected = 6))
+        t2 += 1_100; assertFalse(reset.offer(added = 0, revealed = true, declaredTotal = null, collected = 6))
+        t2 += 5_000; assertTrue(reset.offer(added = 0, revealed = true, declaredTotal = null, collected = 6))
         // No declared total: the count alone never ends it — the window's size is
         // not a total, and ending there capped a long playlist at its first screen.
         val undeclared = CollectEnd()
-        assertFalse(undeclared.offer(added = 3, atBottom = false, declaredTotal = null, collected = 3))
+        assertFalse(undeclared.offer(added = 3, revealed = false, declaredTotal = null, collected = 3))
     }
 
     @Test fun anIncidentalCountElsewhereOnThePageCannotCapCollection() {
@@ -274,12 +275,13 @@ class AmazonPlaylistReaderTest {
     }
 
     @Test fun aVirtualizedListOf84RowsIsCollectedWholeAcrossWindowsGapsAndReplacement() {
-        // A modelled virtualized list: 84 rows, ~10 rendered per window, each step
-        // REPLACING the window (earlier rows unmount as later ones mount), and
-        // every chunk arriving late — the first read after a step still shows the
-        // previous window, and stepping onto the last window reads as the bottom
-        // while its rows are still loading. The collector must end with all 84
-        // and must not conclude inside a lazy gap.
+        // A modelled virtualized list: 84 rows, ~10 rendered per window, each
+        // reveal REPLACING the window (earlier rows unmount as later ones
+        // mount), and every chunk arriving late — the first read after a
+        // reveal still shows the previous window. The collector must end with
+        // all 84 and must not conclude inside a lazy gap: a gap read yields
+        // nothing new, but its chunk lands well inside the quiet window, and
+        // the fresh rows reset the end's count.
         val total = 84
         val window = 10
         val maxStart = total - window
@@ -291,30 +293,39 @@ class AmazonPlaylistReaderTest {
         val collect = AmazonCollect()
         val end = CollectEnd(now = { clock })
         var held = 0
-        fun offered(added: Int, atBottom: Boolean): Boolean {
+        fun offered(added: Int, revealed: Boolean): Boolean {
             assertTrue("the collected set only grows", collect.songs.size >= held)
             held = collect.songs.size
-            return end.offer(added, atBottom, total, collect.songs.size)
+            return end.offer(added, revealed, total, collect.songs.size)
         }
         var start = 0
-        var done = offered(collect.add(rows(0)), atBottom = false)
+        var pending: Int? = null
+        fun reveal(): RevealReport {
+            // Revealing the window's last row asks the list for the next
+            // window; the ask registers now, the chunk lands on a later read.
+            val target = minOf(start + window, maxStart)
+            if (target != start) pending = target
+            val last = minOf(start + window, total) - 1
+            return RevealReport(found = true, who = "a", asin = "B0TRK%05d".format(last), moved = target != start)
+        }
+        var done = offered(collect.add(rows(0)), revealed = false)
         assertFalse(done)
         var guard = 0
         while (!done && guard++ < 300) {
-            val target = minOf(start + window, maxStart)
-            // The gap read: the step was taken, the new window has not rendered —
-            // the old window reads again, and an unloaded end reads as the bottom.
+            val reveal = reveal()
             clock += 1_100
-            done = offered(collect.add(rows(start)), atBottom = target >= maxStart)
+            // The gap read: the reveal was taken, the new window has not
+            // rendered — the old window reads again, yielding nothing new.
+            done = offered(collect.add(rows(start)), revealed = reveal.found)
             assertFalse(
                 "collection concluded inside a lazy gap at ${collect.songs.size} of $total songs",
                 done && collect.songs.size < total,
             )
             if (done) break
             // The chunk lands: the new window replaces the old one.
-            start = target
+            pending?.let { start = it; pending = null }
             clock += 1_100
-            done = offered(collect.add(rows(start)), atBottom = start + window >= total)
+            done = offered(collect.add(rows(start)), revealed = true)
         }
         assertTrue(done)
         assertEquals(total, collect.songs.size)
@@ -450,13 +461,13 @@ class AmazonPlaylistReaderTest {
         // (a rail, already at its own bottom, never moving) and the document
         // never moves either — only the rows' own container travels. A verdict
         // taken from the largest element (the pre-v31 rule) concludes the read
-        // at the first window; judged by the rows' own scroller under
-        // BottomJudge, collection runs to the true bottom with all 84.
+        // at the first window; the judge reads the decoy for what it is and
+        // follows the anchor — and since v44 the collection is not the
+        // steppers' to end at all: reveals drive it to the true end with all 84.
         val total = 84
         val window = 9
-        val maxStart = total - window
-        fun rows(from: Int): List<ImportedSong> =
-            (from until minOf(from + window, total)).map { i ->
+        fun rows(from: Int, count: Int): List<ImportedSong> =
+            (from until minOf(from + count, total)).map { i ->
                 row("B0TRK%05d".format(i), "Song $i", "Artist ${i % 7}")
             }
         val anchorClient = 560
@@ -465,8 +476,9 @@ class AmazonPlaylistReaderTest {
         val collect = AmazonCollect()
         val end = CollectEnd(now = { clock })
         val judge = BottomJudge()
+        var rendered = window
         var anchorTop = 0
-        fun pass(added: Int): Boolean {
+        fun pass(added: Int, revealed: Boolean): Boolean {
             val before = anchorTop
             anchorTop = minOf(anchorTop + anchorClient, anchorHeight - anchorClient)
             val step = ScrollStep(listOf(
@@ -476,16 +488,20 @@ class AmazonPlaylistReaderTest {
             ))
             // The decoy's own reading, every pass: bottom. It must never govern.
             assertTrue(step.reports.first { it.kind == ScrollerKind.LARGEST }.atBottom)
-            return end.offer(added, judge.atBottom(step), total, collect.songs.size)
+            // The judge's advisory verdict is computed for the journal — and
+            // deliberately never offered to the end.
+            judge.atBottom(step)
+            return end.offer(added, revealed, total, collect.songs.size)
         }
-        var start = 0
-        var done = end.offer(collect.add(rows(0)), atBottom = false, declaredTotal = total, collected = collect.songs.size)
+        var done = end.offer(collect.add(rows(0, rendered)), revealed = false, declaredTotal = total, collected = collect.songs.size)
         assertFalse(done)
         var guard = 0
         while (!done && guard++ < 300) {
             clock += 1_100
-            start = minOf(start + window, maxStart)
-            done = pass(collect.add(rows(start)))
+            val moved = rendered < total
+            if (moved) rendered = minOf(total, rendered + window)
+            val reveal = RevealReport(found = true, who = "a", asin = "B0TRK%05d".format(rendered - 1), moved = moved)
+            done = pass(collect.add(rows(0, rendered)), revealed = reveal.found)
             assertFalse(
                 "collection concluded at ${collect.songs.size} of $total behind the decoy's verdict",
                 done && collect.songs.size < total,
@@ -496,22 +512,146 @@ class AmazonPlaylistReaderTest {
         assertEquals((0 until total).map { "Song $it" }, collect.songs.map { it.title })
     }
 
-    @Test fun theJournalLineNamesTheScrollersAndTheVerdict() {
-        val pass = CollectPass(3, listOf(
+    @Test fun theJournalLineNamesTheRevealTheScrollersAndTheVerdict() {
+        val pass = CollectPass(3, RevealReport(found = true, who = "a.title-link", asin = "B0TRACK009", moved = true), listOf(
             ScrollerReport(ScrollerKind.ANCHOR, "div.tracklist", 0, 540, 5_210, 557),
             ScrollerReport(ScrollerKind.LARGEST, "div.rail", 0, 0, 640, 640),
         ), added = 9, held = 28, judgedBottom = false)
         val line = pass.line()
         assertTrue(line.contains("pass 3"))
+        assertTrue(line.contains("reveal a.title-link (B0TRACK009): moved"))
+        assertTrue(line.contains("+9 songs, 19→28 held"))
         assertTrue(line.contains("anchor div.tracklist top 0→540"))
         assertTrue(line.contains("largest div.rail"))
         assertTrue(line.contains("[at bottom]"))
-        assertTrue(line.contains("+9 songs, 28 held"))
-        assertTrue(line.contains("bottom judged: no"))
-        // And the readout carries the journal when the read kept one.
-        val text = readout().copy(journal = listOf(line)).text()
+        assertTrue(line.contains("steppers' bottom (advisory): no"))
+        // A reveal that found no row says so, in the pass's own line.
+        val noRow = CollectPass(4, RevealReport(found = false, who = "", asin = "", moved = false),
+            emptyList(), added = 0, held = 28, judgedBottom = false)
+        assertTrue(noRow.line().contains("reveal: no row element found"))
+        assertTrue(noRow.line().contains("28→28 held"))
+        // And the readout carries the landscape and the journal when the read kept them.
+        val text = readout().copy(
+            landscape = listOf(AncestorReport("div.tracklist", 5_210, 557).line()),
+            journal = listOf(line),
+        ).text()
+        assertTrue(text.contains("scroll landscape (the first row's scrollable ancestors):"))
+        assertTrue(text.contains("div.tracklist (height 5210, client 557)"))
         assertTrue(text.contains("collect journal:"))
         assertTrue(text.contains("pass 3"))
+    }
+
+    @Test fun revealsCollectTheConvictionShapedPageWholeWhileTheStepperVerdictFiresAtTheFirstWindow() {
+        // The shape of Tyson's v43 read of the 84-song Hype Playlist, modelled
+        // pass for pass from its Read details journal: 9 rows rendered; the
+        // rows' own anchor scroller never appears; the document never scrolls
+        // (height 494 = client 494); the largest container (div.css-g5y9jx,
+        // height 1286, client 494) is stepped through its whole range —
+        // 0→444→888→1286 — and renders NOTHING, ever. Rows render only when
+        // the last row is revealed into its own container.
+        val total = 84
+        val window = 9
+        var rendered = window
+        fun visible(): List<ImportedSong> =
+            (0 until rendered).map { i -> row("B0TRK%05d".format(i), "Song $i", "Artist ${i % 7}") }
+        fun reveal(): RevealReport {
+            val lastAsin = "B0TRK%05d".format(rendered - 1)
+            val moved = rendered < total
+            if (moved) rendered = minOf(total, rendered + window)
+            return RevealReport(found = true, who = "a", asin = lastAsin, moved = moved)
+        }
+        // NEGATIVE CONTROL — the old chain against the same page: the journal's
+        // own steps through the surviving BottomJudge. Its fallback (no anchor,
+        // a document that never moves) hands the verdict to the largest
+        // container, which reads bottom from pass 2 onward — while 75 songs
+        // are still unrendered. Under the pre-v44 rule that verdict WAS the
+        // end's input, and the read concluded at 9 held: the journal Tyson
+        // sent, exactly. (The verdict is advisory now; the judge itself is
+        // unchanged, so this pins the fixture to the conviction.)
+        val judge = BottomJudge()
+        val journalSteps = listOf(0 to 444, 444 to 888, 888 to 1286, 1286 to 1286).map { (before, after) ->
+            ScrollStep(listOf(
+                ScrollerReport(ScrollerKind.DOCUMENT, "html", 0, 0, 494, 494),
+                ScrollerReport(ScrollerKind.LARGEST, "div.css-g5y9jx", before, after, 1286, 494),
+            ))
+        }
+        assertEquals(listOf(false, true, true, true), journalSteps.map { judge.atBottom(it) })
+        // The reveal-driven collection against the same page: every pass
+        // reveals the last held row, the list renders its next window into
+        // its own container, and the haul grows to the whole list.
+        var clock = 0L
+        val collect = AmazonCollect()
+        val end = CollectEnd(now = { clock })
+        val journal = mutableListOf<CollectPass>()
+        var done = end.offer(collect.add(visible()), revealed = false, declaredTotal = null, collected = collect.songs.size)
+        assertFalse(done)
+        assertEquals(window, collect.songs.size)
+        var pass = 0
+        while (!done && pass < 120) {
+            pass++
+            val reveal = reveal()
+            val added = collect.add(visible())
+            journal += CollectPass(pass, reveal, emptyList(), added, collect.songs.size, judgedBottom = false)
+            clock += 1_100
+            done = end.offer(added, revealed = reveal.found, declaredTotal = null, collected = collect.songs.size)
+            assertFalse(
+                "collection concluded at ${collect.songs.size} of $total behind a stepper-shaped stall",
+                done && collect.songs.size < total,
+            )
+        }
+        assertTrue(done)
+        assertEquals(total, collect.songs.size)
+        assertEquals((0 until total).map { "Song $it" }, collect.songs.map { it.title })
+        // The journal shows the reveal working, pass by pass: the first pass
+        // reveals the 9th row and the held count grows 9→18; the last growth
+        // pass reveals the 81st row and lands on 84.
+        val lines = journal.map { it.line() }
+        assertTrue(lines.first().contains("reveal a (B0TRK00008): moved"))
+        assertTrue(lines.first().contains("9→18 held"))
+        assertTrue(lines.any { it.contains("reveal a (B0TRK00080): moved") && it.contains("→84 held") })
+        // And the readout carries the container landscape beside the journal.
+        val text = readout().copy(
+            landscape = listOf(AncestorReport("div.css-g5y9jx", 1286, 494).line()),
+            journal = lines,
+        ).text()
+        assertTrue(text.contains("scroll landscape (the first row's scrollable ancestors):"))
+        assertTrue(text.contains("div.css-g5y9jx (height 1286, client 494)"))
+        assertTrue(text.contains("pass 1: reveal a (B0TRK00008): moved"))
+    }
+
+    @Test fun revealsThatYieldNothingConcludeHonestlyWithTheTotalUnknown() {
+        // A page that renders 12 rows and no more, and states no total: the
+        // reveals find the last row every pass and yield nothing, so the
+        // collection concludes through the quiet window holding the partial
+        // 12 — and the summary states the total as UNKNOWN. It must never
+        // dress the haul up as the whole list ("12 of 12"), the v29 lie in
+        // its other shape.
+        val rows12 = (0 until 12).map { i -> row("B0TRK%05d".format(i), "Song $i", "Artist ${i % 7}") }
+        var clock = 0L
+        val collect = AmazonCollect()
+        val end = CollectEnd(now = { clock })
+        val journal = mutableListOf<CollectPass>()
+        var done = end.offer(collect.add(rows12), revealed = false, declaredTotal = null, collected = collect.songs.size)
+        assertFalse(done)
+        var pass = 0
+        while (!done && pass < 60) {
+            pass++
+            clock += 1_100
+            val reveal = RevealReport(found = true, who = "a", asin = "B0TRK00011", moved = false)
+            val added = collect.add(rows12)
+            journal += CollectPass(pass, reveal, emptyList(), added, collect.songs.size, judgedBottom = false)
+            done = end.offer(added, revealed = reveal.found, declaredTotal = null, collected = collect.songs.size)
+        }
+        assertTrue("collection concludes through the quiet window", done)
+        assertEquals(12, collect.songs.size)
+        // The journal shows the stall plainly: still reveals, no growth.
+        assertTrue(journal.first().line().contains("reveal a (B0TRK00011): still"))
+        assertTrue(journal.first().line().contains("12→12 held"))
+        // The summary's honesty: no total was stated, so none is claimed.
+        val summary = ReadSummary.of(found = collect.songs.size, declared = null)
+        assertFalse(summary.totalKnown)
+        assertFalse(summary.isShort)
+        assertEquals(0, summary.shortBy)
     }
 
     @Test fun catalogCompletionFillsAnAmazonRowWithoutASpotifyId() = runBlocking {

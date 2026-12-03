@@ -115,6 +115,14 @@ data class AmazonReadout(
     /** The first poll met an empty shell and the page was reloaded once (see the session). */
     val reloaded: Boolean = false,
     /**
+     * The container landscape the collection worked in, measured once per
+     * read: every scrollable ancestor of the page's first row
+     * ([AncestorReport.line]). A collection that stalls is diagnosed against
+     * this — a list whose rows' ancestors never scroll is a different failure
+     * from a list that merely stopped rendering.
+     */
+    val landscape: List<String> = emptyList(),
+    /**
      * The scroll collection's journal, one line per pass ([CollectPass.line]):
      * which scrollers were stepped, how each moved, and the bottom verdict it
      * was given. Kept for completed reads as much as failed ones — the confirm
@@ -140,6 +148,10 @@ data class AmazonReadout(
         appendLine("load: $loadOutcome")
         appendLine("reloaded once: ${if (reloaded) "yes" else "no"}")
         appendLine("last poll: $lastPoll")
+        if (landscape.isNotEmpty()) {
+            appendLine("scroll landscape (the first row's scrollable ancestors):")
+            landscape.forEach { appendLine("  $it") }
+        }
         if (journal.isNotEmpty()) {
             appendLine("collect journal:")
             journal.forEach { appendLine("  $it") }
@@ -532,22 +544,34 @@ class AmazonCollect {
 
 /**
  * When a scroll collection is over, as a decision of its own so it is testable
- * without a phone: the list's true bottom has repeated with no new rows across
- * [bottomStallsToEnd] stepped passes running AND a full [bottomQuietMs] of no
- * growth at the bottom. The time half matters as much as the count: a
- * virtualized player loads its next chunk asynchronously, so an apparent
- * bottom can sit empty for several passes while more rows are on their way —
- * ending on the pass count alone concluded collections inside that lazy-load
- * gap.
+ * without a phone: reveal passes have yielded no new rows across
+ * [bottomStallsToEnd] passes running AND a full [bottomQuietMs] of no growth.
+ * The time half matters as much as the count: a virtualized player loads its
+ * next chunk asynchronously, so an apparent end can sit empty for several
+ * passes while more rows are on their way — ending on the pass count alone
+ * concluded collections inside that lazy-load gap.
  *
- * The page's declared total is NOT a stop rule — it is advisory, sizing only
- * the summary's "of M". It was one until v29, and a misread total ended real
- * collections: the page's chrome stated an incidental 10 ahead of an 84-song
- * header, the reader took 10 as the total, and collection stopped the moment
- * 10 were held. A total can understate (a rail card's count, a stale header)
- * as easily as the window's size can masquerade as one, so the bottom rule —
- * with the session's own pass and time caps behind it — is the only end.
- * [now] is a seam: tests drive the clock.
+ * A pass counts toward the end only when it was REVEAL-driven: the last held
+ * row was found in the page and revealed (see the session's reveal step), and
+ * the pass still yielded no new rows. A pass whose reveal found no row to
+ * work on is no evidence either way and counts for nothing — the session's
+ * pass and time caps bound such a read, as they always have. The scroll
+ * steppers' bottom verdict ([BottomJudge]) is NOT an input here any more: it
+ * concluded a real 84-song read at its first 9-song window (v43's journal:
+ * the rows' own anchor scroller never appeared, the document could not move,
+ * and the judge's fallback handed the verdict to the largest container, a
+ * decoy that had scrolled its whole range rendering nothing). The steppers
+ * still run as a supplement and their verdict is still journaled — as
+ * evidence, never as the end.
+ *
+ * The page's declared total is NOT a stop rule either — it is advisory,
+ * sizing only the summary's "of M". It was one until v29, and a misread total
+ * ended real collections: the page's chrome stated an incidental 10 ahead of
+ * an 84-song header, the reader took 10 as the total, and collection stopped
+ * the moment 10 were held. A total can understate (a rail card's count, a
+ * stale header) as easily as the window's size can masquerade as one, so the
+ * reveal rule — with the session's own pass and time caps behind it — is the
+ * only end. [now] is a seam: tests drive the clock.
  */
 internal class CollectEnd(
     private val bottomStallsToEnd: Int = 3,
@@ -558,13 +582,14 @@ internal class CollectEnd(
     private var quietSince: Long? = null
 
     /**
-     * Offers one collection pass: [added] rows were new, the list rested
-     * [atBottom], the page declares [declaredTotal] songs (null when it states
-     * none — carried for the caller's summary, never consulted here) and
-     * [collected] are held. True when the collection is over.
+     * Offers one collection pass: [added] rows were new, the pass's reveal
+     * found its row ([revealed] — a pass that found nothing is no evidence),
+     * the page declares [declaredTotal] songs (null when it states none —
+     * carried for the caller's summary, never consulted here) and [collected]
+     * are held. True when the collection is over.
      */
-    fun offer(added: Int, atBottom: Boolean, declaredTotal: Int?, collected: Int): Boolean {
-        if (atBottom && added == 0) {
+    fun offer(added: Int, revealed: Boolean, declaredTotal: Int?, collected: Int): Boolean {
+        if (revealed && added == 0) {
             stalls++
             val since = quietSince ?: now().also { quietSince = it }
             if (stalls >= bottomStallsToEnd && now() - since >= bottomQuietMs) return true
@@ -639,10 +664,54 @@ internal data class ScrollStep(val reports: List<ScrollerReport>) {
 }
 
 /**
+ * The outcome of one reveal: the last held row's element was asked to show
+ * itself (`scrollIntoView`), and the page answered. [found] is whether a row
+ * element was there to reveal at all — a pass that found none is no evidence
+ * (see [CollectEnd]); [who] and [asin] say WHICH row was revealed, the
+ * journal's record of where the driver was working; [moved] is whether any
+ * scrollable ancestor's top changed under the reveal. Movement is journal
+ * colour, never a verdict: the end is decided by rows yielded, not by pixels
+ * travelled — a container can traverse its whole range rendering nothing
+ * (v43's journal), and a list at its true end can still shift a few pixels
+ * settling its last row into view.
+ */
+internal data class RevealReport(
+    val found: Boolean,
+    val who: String,
+    val asin: String,
+    val moved: Boolean,
+) {
+    /** This reveal's phrase for a pass journal. */
+    fun journalText(): String = when {
+        !found -> "reveal: no row element found"
+        moved -> "reveal $who${asinSuffix()}: moved"
+        else -> "reveal $who${asinSuffix()}: still"
+    }
+
+    private fun asinSuffix(): String = if (asin.isNotBlank()) " ($asin)" else ""
+}
+
+/**
+ * One scrollable ancestor of the page's first row, measured once per read:
+ * the container landscape the collection works in. Kept on the readout so a
+ * stalled read shows the containers it actually had — which of them could
+ * scroll, and how far — instead of leaving the next diagnosis to guess at
+ * the page's shape from the pass journal alone.
+ */
+internal data class AncestorReport(val who: String, val height: Int, val client: Int) {
+    fun line(): String = "$who (height $height, client $client)"
+}
+
+/**
  * Whether a stepped pass rested at the list's TRUE bottom, judged from the
  * pass's [ScrollStep] — a decision of its own so it is testable without a
- * phone. Two rules, learned from three reads that each ended at the first
- * window:
+ * phone. ADVISORY since v44: the verdict is journaled on every pass as
+ * evidence, but it no longer ends a collection ([CollectEnd] is fed by
+ * reveals) — on the page shape of Tyson's v43 read its own fallback chain
+ * (no anchor scroller at all, a document that cannot move) handed the
+ * verdict to the largest container, a decoy, and the read ended at its
+ * first window. Two rules, learned from three reads that each ended at the
+ * first window:
  *
  *  - The verdict comes from the scroller that contains the rows (the anchor's
  *    own scrollable ancestor), never from the page's largest scrollable
@@ -673,24 +742,33 @@ internal class BottomJudge {
 }
 
 /**
- * One pass of a scroll collection, journaled: which scrollers were stepped and
- * how each answered, what the pass added, what the read then held, and the
- * bottom verdict it was given. The journal rides the read's readout (see
- * [AmazonReadout]) onto the confirm step's Read details, so a read that still
- * stops early on a real page carries its own diagnosis with it.
+ * One pass of a scroll collection, journaled: the pass's reveal and its
+ * outcome, which scrollers the supplemental step measured and how each
+ * answered, what the pass added (rows held before → after), and the
+ * steppers' bottom verdict — advisory since v44, kept because a verdict
+ * that fires early against a reveal still producing rows is exactly the
+ * tell of the failure it used to cause. The journal rides the read's
+ * readout (see [AmazonReadout]) onto the confirm step's Read details, so a
+ * read that still stops early on a real page carries its own diagnosis
+ * with it.
  */
 internal data class CollectPass(
     val pass: Int,
+    val reveal: RevealReport?,
     val reports: List<ScrollerReport>,
     val added: Int,
     val held: Int,
     val judgedBottom: Boolean,
 ) {
+    /** Rows held before this pass: the journal's before in before → after. */
+    val heldBefore: Int get() = held - added
+
     fun line(): String = buildString {
         append("pass $pass: ")
-        if (reports.isEmpty()) append("no scroller answered")
-        else append(reports.joinToString(" · ") { it.journalText() })
-        append(" · +$added songs, $held held · bottom judged: ${if (judgedBottom) "yes" else "no"}")
+        append(reveal?.journalText() ?: "reveal: not run")
+        append(" · +$added songs, $heldBefore→$held held")
+        if (reports.isNotEmpty()) append(" · " + reports.joinToString(" · ") { it.journalText() })
+        append(" · steppers' bottom (advisory): ${if (judgedBottom) "yes" else "no"}")
     }
 }
 
@@ -745,6 +823,8 @@ class AmazonReadSession(context: Context, val url: String) {
     private var reloaded = false
     /** Every collect pass, journaled as it happens: the read's own evidence (see [CollectPass]). */
     private val collectJournal = mutableListOf<CollectPass>()
+    /** The first row's scrollable ancestors, measured once per read (see [AncestorReport]). */
+    private var landscape: List<String> = emptyList()
 
     val webView: WebView = WebView(context).apply {
         settings.javaScriptEnabled = true
@@ -867,15 +947,23 @@ class AmazonReadSession(context: Context, val url: String) {
     }
 
     /**
-     * Scroll-and-collect from a first reading: see [AmazonCollect]. The list is
-     * VIRTUALIZED — it renders the rows near where it rests — so the scroll
-     * advances a screen at a time and every resting place is read; a jump to
-     * the bottom would skip the middle rows' rendering entirely, and they
-     * would never be collected (a long playlist importing as a handful of
-     * songs). [CollectEnd] decides when it is over: the true bottom repeating
-     * empty through its quiet window — never the size of the window that
-     * happened to be showing, and never the total the page declares (advisory
-     * only: it sizes the summary, it stops nothing).
+     * Reveal-and-collect from a first reading: see [AmazonCollect]. The list
+     * is VIRTUALIZED — it renders the rows near where it rests — so each pass
+     * reveals the last held row where it sits (`scrollIntoView`): the browser
+     * scrolls whichever of the row's ancestors actually need scrolling to
+     * show it, and the list renders what the reveal brings into view. That
+     * replaced stepping a chosen container's scrollTop (v43 and earlier),
+     * whose assumption a real read convicted: the page's largest container
+     * scrolled its whole range across seven passes and rendered nothing —
+     * the list does not take its rendering cues from that container's
+     * scroll position, and the rows' own scroller never appeared for the
+     * stepper to step at all. The steppers still run after each reveal as a
+     * supplement (a page whose list does load on container scroll loses
+     * nothing by it), and their bottom verdict is journaled — but it is
+     * advisory only: [CollectEnd] decides when it is over, from reveal
+     * passes yielding no new rows through the quiet window — never the size
+     * of the window that happened to be showing, and never the total the
+     * page declares (advisory only: it sizes the summary, it stops nothing).
      */
     private suspend fun collect(first: AmazonDom.Page) {
         val collect = AmazonCollect()
@@ -884,12 +972,16 @@ class AmazonReadSession(context: Context, val url: String) {
         foundCount = collect.songs.size
         declaredTotal = declared ?: 0
         stage = amazonPollStage(foundCount, declared ?: Int.MAX_VALUE)
+        // The container landscape, once per read: which scrollable ancestors
+        // the first row actually has (see AncestorReport).
+        if (landscape.isEmpty()) landscape = scrollLandscape()
         val end = CollectEnd()
         val judge = BottomJudge()
         var passes = 0
         val deadline = System.currentTimeMillis() + COLLECT_CAP_MS
-        var done = end.offer(first.rows.size, atBottom = false, declared, collect.songs.size)
+        var done = end.offer(first.rows.size, revealed = false, declared, collect.songs.size)
         while (!done && passes < MAX_SCROLL_PASSES && System.currentTimeMillis() < deadline) {
+            val reveal = revealLastRow(collect.songs.lastOrNull())
             val step = scrollStep()
             delay(SCROLL_SETTLE_MS)
             val html = serialize()
@@ -900,14 +992,13 @@ class AmazonReadSession(context: Context, val url: String) {
             foundCount = collect.songs.size
             declaredTotal = declared ?: 0
             stage = amazonPollStage(foundCount, declared ?: Int.MAX_VALUE)
-            // The bottom verdict is the judge's, not any single scroller's: the
-            // rows' own container decides, and only once it has proven it moves
-            // (see BottomJudge). Every pass is journaled either way.
+            // The steppers' verdict rides the journal as evidence; the end is
+            // the reveal's (see CollectEnd). Every pass is journaled either way.
             val judgedBottom = judge.atBottom(step)
-            collectJournal += CollectPass(passes + 1, step?.reports.orEmpty(), added, collect.songs.size, judgedBottom)
+            collectJournal += CollectPass(passes + 1, reveal, step?.reports.orEmpty(), added, collect.songs.size, judgedBottom)
             lastPoll = "collect pass ${passes + 1}: +$added songs, ${collect.songs.size} held"
             passes++
-            done = end.offer(added, judgedBottom, declared, collect.songs.size)
+            done = end.offer(added, revealed = reveal?.found == true, declared, collect.songs.size)
         }
         // The read's own statement of itself: whole against a stated total, short
         // by a number the confirm step shows plainly — or, when the page never
@@ -942,6 +1033,7 @@ class AmazonReadSession(context: Context, val url: String) {
         loadOutcome = loadOutcome,
         lastPoll = lastPoll,
         reloaded = reloaded,
+        landscape = landscape,
         journal = collectJournal.map { it.line() },
     )
 
@@ -1018,6 +1110,44 @@ class AmazonReadSession(context: Context, val url: String) {
             }
             ScrollStep(reports)
         }.getOrNull()
+    }
+
+    /**
+     * Reveals the last held row in the page — `scrollIntoView` on its element,
+     * so the browser scrolls whichever ancestors need it — and reports how the
+     * page answered (see [RevealReport]). Null when the page did not answer.
+     */
+    private suspend fun revealLastRow(last: ImportedSong?): RevealReport? {
+        val script = REVEAL_JS.replace("__ASIN__", org.json.JSONObject.quote(last?.asin.orEmpty()))
+        val raw = runJs(js, script, EVAL_TIMEOUT_MS) ?: return null
+        return runCatching {
+            val o = org.json.JSONObject(raw)
+            RevealReport(
+                found = o.optBoolean("found"),
+                who = o.optString("who"),
+                asin = o.optString("asin"),
+                moved = o.optBoolean("moved"),
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * The scrollable ancestors of the page's first row, measured once per
+     * read: the readout's landscape (see [AncestorReport]). A page that does
+     * not answer, or a row no scrollable ancestor holds, says so in one line
+     * rather than leaving the landscape blank.
+     */
+    private suspend fun scrollLandscape(): List<String> {
+        val raw = runJs(js, LANDSCAPE_JS, EVAL_TIMEOUT_MS)
+            ?: return listOf("(the page did not answer)")
+        return runCatching {
+            val arr = org.json.JSONObject(raw).getJSONArray("ancestors")
+            val lines = (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                AncestorReport(o.getString("who"), o.getInt("height"), o.getInt("client")).line()
+            }
+            lines.ifEmpty { listOf("(no scrollable ancestor holds the first row)") }
+        }.getOrDefault(listOf("(unreadable)"))
     }
 
     /** The rendered page as HTML, its shadow roots inlined where their hosts stand. */
@@ -1166,6 +1296,158 @@ class AmazonReadSession(context: Context, val url: String) {
               if (doc !== anchorScroller) report('document', doc, true);
               if (largest && largest !== anchorScroller && largest !== doc) report('largest', largest, !anchorScroller);
               return JSON.stringify({reports: reports});
+            })()
+        """
+
+        /**
+         * Reveals the last held row: finds its element — the last link in the
+         * page carrying its ASIN, else the page's last track link, else the
+         * last row-shaped element — and calls scrollIntoView on it, so the
+         * BROWSER scrolls whichever of the row's ancestors actually need
+         * scrolling to show it. The app no longer guesses the list's scroller:
+         * the stepper's guess (the rows' tally, else the largest container)
+         * is what a real read convicted — the anchor never appeared on that
+         * page at all, and the largest container's full scroll range rendered
+         * nothing. Reports {"found":…,"who":…,"asin":…,"moved":…}: whether a
+         * row was there, which row it was, and whether any scrollable
+         * ancestor's top (or the window's) changed under the reveal.
+         * __ASIN__ is replaced with the last held row's ASIN, JSON-quoted.
+         */
+        const val REVEAL_JS = """
+            (function(){
+              var wanted = __ASIN__;
+              function deepAll(root, out){
+                var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                for (var i = 0; i < els.length; i++) {
+                  var e = els[i];
+                  out.push(e);
+                  if (e.shadowRoot) deepAll(e.shadowRoot, out);
+                }
+                return out;
+              }
+              function describe(e){
+                var s = e.tagName ? e.tagName.toLowerCase() : '?';
+                if (e.id) s += '#' + e.id;
+                else if (typeof e.className === 'string' && e.className.trim()) s += '.' + e.className.trim().split(/\s+/)[0];
+                return s;
+              }
+              function scrollable(e){ return e.scrollHeight > e.clientHeight + 40; }
+              function ancestorsOf(el){
+                var out = [];
+                var n = el;
+                while (n) {
+                  if (n.nodeType === 1 && scrollable(n)) out.push(n);
+                  if (n.parentElement) { n = n.parentElement; continue; }
+                  var r = n.getRootNode ? n.getRootNode() : null;
+                  n = (r && r.host) ? r.host : null;
+                }
+                return out;
+              }
+              function rowShaped(e){
+                var tag = e.tagName ? e.tagName.toLowerCase() : '';
+                var tid = (e.getAttribute ? (e.getAttribute('data-testid') || '') : '').toLowerCase();
+                var cls = typeof e.className === 'string' ? e.className.toLowerCase() : '';
+                if (tid.indexOf('tracklist') >= 0 || cls.indexOf('tracklist') >= 0) return false;
+                return tag.indexOf('track') >= 0 || tid.indexOf('track') >= 0 || tid.indexOf('row') >= 0 ||
+                  cls.indexOf('track-row') >= 0 || cls.indexOf('trackrow') >= 0;
+              }
+              var all = deepAll(document, []);
+              var links = [];
+              for (var i = 0; i < all.length; i++) {
+                var h = all[i].getAttribute ? all[i].getAttribute('href') : null;
+                if (h && h.indexOf('trackAsin=') >= 0) links.push(all[i]);
+              }
+              var target = null, asin = '';
+              if (wanted) {
+                for (var j = links.length - 1; j >= 0; j--) {
+                  if ((links[j].getAttribute('href') || '').indexOf('trackAsin=' + wanted) >= 0) {
+                    target = links[j]; asin = wanted; break;
+                  }
+                }
+              }
+              if (!target && links.length) {
+                target = links[links.length - 1];
+                var m = /trackAsin=([A-Za-z0-9]{10})/.exec(target.getAttribute('href') || '');
+                asin = m ? m[1] : '';
+              }
+              if (!target) {
+                var rows = [];
+                for (var k = 0; k < all.length; k++) if (rowShaped(all[k])) rows.push(all[k]);
+                if (rows.length) target = rows[rows.length - 1];
+              }
+              if (!target) return JSON.stringify({found: false, who: '', asin: '', moved: false});
+              var anc = ancestorsOf(target);
+              var before = [];
+              for (var q = 0; q < anc.length; q++) before.push(anc[q].scrollTop || 0);
+              var docBefore = window.scrollY || 0;
+              try { target.scrollIntoView({block: 'end', behavior: 'auto'}); }
+              catch (err) { target.scrollIntoView(false); }
+              var moved = (window.scrollY || 0) !== docBefore;
+              for (var z = 0; z < anc.length; z++) if ((anc[z].scrollTop || 0) !== before[z]) moved = true;
+              return JSON.stringify({found: true, who: describe(target), asin: asin, moved: moved});
+            })()
+        """
+
+        /**
+         * The container landscape, measured once per read: every scrollable
+         * ancestor of the page's FIRST row (the same row-finding as
+         * [REVEAL_JS], first instead of last), reported as
+         * {"ancestors":[{"who":…,"height":…,"client":…}, …]} (see
+         * [AncestorReport]). The readout keeps it so a collection that
+         * stalls shows the containers it had — a landscape whose only
+         * scrollable ancestor is a chrome panel is the conviction's shape,
+         * visible in one screenshot instead of inferred from a journal.
+         */
+        const val LANDSCAPE_JS = """
+            (function(){
+              function deepAll(root, out){
+                var els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                for (var i = 0; i < els.length; i++) {
+                  var e = els[i];
+                  out.push(e);
+                  if (e.shadowRoot) deepAll(e.shadowRoot, out);
+                }
+                return out;
+              }
+              function describe(e){
+                var s = e.tagName ? e.tagName.toLowerCase() : '?';
+                if (e.id) s += '#' + e.id;
+                else if (typeof e.className === 'string' && e.className.trim()) s += '.' + e.className.trim().split(/\s+/)[0];
+                return s;
+              }
+              function scrollable(e){ return e.scrollHeight > e.clientHeight + 40; }
+              function ancestorsOf(el){
+                var out = [];
+                var n = el;
+                while (n) {
+                  if (n.nodeType === 1 && scrollable(n)) out.push(n);
+                  if (n.parentElement) { n = n.parentElement; continue; }
+                  var r = n.getRootNode ? n.getRootNode() : null;
+                  n = (r && r.host) ? r.host : null;
+                }
+                return out;
+              }
+              var all = deepAll(document, []);
+              var first = null;
+              for (var i = 0; i < all.length; i++) {
+                var h = all[i].getAttribute ? all[i].getAttribute('href') : null;
+                if (h && h.indexOf('trackAsin=') >= 0) { first = all[i]; break; }
+              }
+              if (!first) {
+                for (var k = 0; k < all.length; k++) {
+                  var e2 = all[k];
+                  var tag = e2.tagName ? e2.tagName.toLowerCase() : '';
+                  var tid = (e2.getAttribute ? (e2.getAttribute('data-testid') || '') : '').toLowerCase();
+                  if (tag.indexOf('track') >= 0 || tid.indexOf('track') >= 0) { first = e2; break; }
+                }
+              }
+              if (!first) return JSON.stringify({ancestors: []});
+              var anc = ancestorsOf(first);
+              var out = [];
+              for (var q = 0; q < anc.length; q++) {
+                out.push({who: describe(anc[q]), height: Math.round(anc[q].scrollHeight || 0), client: Math.round(anc[q].clientHeight || 0)});
+              }
+              return JSON.stringify({ancestors: out});
             })()
         """
     }
