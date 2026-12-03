@@ -539,18 +539,31 @@ private fun YoutubeImportDialog(
                         // No ladder rung offered audio: the video's own player
                         // is being asked in the page below — the user watches
                         // the same player the leg listens to, and clears any
-                        // wall YouTube shows on its own page there.
+                        // wall YouTube shows on its own page there. The line
+                        // names the leg's stage (loading the player, starting
+                        // the video, listening to it play, capturing) — or the
+                        // one instruction the user may have to act on.
                         val w = web
-                        Text(
-                            stringResource(
-                                if (w?.phase == com.music.spotui.data.api.YoutubeWebAudioSession.Phase.NEEDS_USER) {
-                                    R.string.youtube_import_web_wall
-                                } else {
-                                    R.string.youtube_import_web_fetching
-                                },
-                            ),
-                            color = AppMuted, fontSize = 14.sp,
-                        )
+                        val stage = w?.stage ?: com.music.spotui.data.api.YtWebStage.LOADING
+                        when {
+                            w?.phase == com.music.spotui.data.api.YoutubeWebAudioSession.Phase.NEEDS_USER ->
+                                Text(stringResource(R.string.youtube_import_web_wall), color = AppMuted, fontSize = 14.sp)
+                            stage == com.music.spotui.data.api.YtWebStage.TAP_TO_PLAY ->
+                                Text(stringResource(R.string.youtube_import_web_tap), color = AppMuted, fontSize = 14.sp)
+                            stage == com.music.spotui.data.api.YtWebStage.STARTING ->
+                                Text(stringResource(R.string.youtube_import_web_starting), color = AppMuted, fontSize = 14.sp)
+                            stage == com.music.spotui.data.api.YtWebStage.FETCHING ->
+                                Text(stringResource(R.string.youtube_import_web_saving), color = AppMuted, fontSize = 14.sp)
+                            stage == com.music.spotui.data.api.YtWebStage.WAITING_FOR_AUDIO && (w?.capturedCount ?: 0) > 0 ->
+                                Text(
+                                    stringResource(R.string.youtube_import_web_capturing, w?.capturedCount ?: 0),
+                                    color = AppMuted, fontSize = 14.sp,
+                                )
+                            stage == com.music.spotui.data.api.YtWebStage.WAITING_FOR_AUDIO ->
+                                Text(stringResource(R.string.youtube_import_web_listening), color = AppMuted, fontSize = 14.sp)
+                            else ->
+                                Text(stringResource(R.string.youtube_import_web_loading), color = AppMuted, fontSize = 14.sp)
+                        }
                         if (w != null) {
                             Box(
                                 Modifier.fillMaxWidth().padding(top = 12.dp)

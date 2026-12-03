@@ -156,6 +156,9 @@ object YoutubeInnertube {
         OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
     }
 
+    /** The whole ladder walk's budget: the rungs' timeouts may not stack past it. */
+    private const val LADDER_BUDGET_MS = 90_000L
+
     /**
      * One ladder client's identity, as a value: name, version, agent, key,
      * host and header number are the request the platform's own clients
@@ -388,7 +391,24 @@ object YoutubeInnertube {
         withContext(Dispatchers.IO) {
             val answers = ArrayList<YtPlayerInfo>()
             var audioLabel: String? = null
+            val startedAt = System.currentTimeMillis()
             for (client in clients()) {
+                // The ladder's own budget: a rung that hangs costs its
+                // timeout, but the SUM is bounded — v41's walk could stack
+                // eight rungs' timeouts into minutes of "Reading the video…"
+                // before the WebView leg ever started.
+                if (System.currentTimeMillis() - startedAt > LADDER_BUDGET_MS) {
+                    readout?.legs?.add(
+                        YoutubeLeg(
+                            label = "player ladder",
+                            url = "youtubei/v1/player",
+                            http = null,
+                            bytes = 0,
+                            facts = "stopped: the ladder's ${LADDER_BUDGET_MS / 1000}s budget ran out with rungs unasked",
+                        ),
+                    )
+                    break
+                }
                 val (info, leg) = ask(client, videoId)
                 readout?.legs?.add(leg)
                 if (info == null) continue

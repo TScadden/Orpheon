@@ -66,6 +66,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * planning and the byte assembly are pinned by unit tests; whether
  * YouTube's player in a WebView on the phone hands over its audio is the
  * phone's verdict, and the readout is built to give it.
+ *
+ * v42 (2026-12-03): the phone's first verdict was the video PLAYING in the
+ * window while the import never completed — the leg's ears and its clocks
+ * were the fault, not the page. The session half below is reshaped around
+ * that evidence: the embed player page instead of the watch page, playback
+ * started every poll and verified off the player's own state, a second
+ * ear (the page's resource log) for the service worker's fetches the
+ * request watcher cannot see, named stages under one bounded budget, and
+ * a journal that records where the wait went. See [YoutubeWebAudioSession].
  */
 
 /** One request the page's player made for media: the facts the assembly needs, parsed from its address. */
@@ -345,6 +354,216 @@ internal fun youtubePageWall(text: String): Boolean {
         "confirm your age" in t || "sign in to confirm" in t
 }
 
+/** The page the leg loads first: the embed player — the one page YouTube builds to fit a frame and start on request. */
+internal fun youtubeEmbedUrl(videoId: String): String =
+    "https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
+
+/** The page the leg falls back to when the embed page grows no player at all: the watch page, as v41 loaded. */
+internal fun youtubeWatchUrl(videoId: String): String =
+    "https://www.youtube.com/watch?v=$videoId"
+
+/**
+ * The WebView leg's stages, as the dialog names them and the readout
+ * records them. v41 ran the whole leg under one status line and one
+ * 90-second cap, so a leg that was loading, a leg waiting on a player that
+ * never started, and a leg listening to a playing video were
+ * indistinguishable — on screen and in the evidence. The stages are
+ * computed by [YoutubeWebStages] from plain facts, so the machine is
+ * pinned by unit tests and the session only has to keep the facts honest.
+ */
+enum class YtWebStage {
+    LOADING, STARTING, WAITING_FOR_AUDIO, TAP_TO_PLAY, WALL, FETCHING, DONE, FAILED, CANCELLED,
+}
+
+/** The leg's clocks: one overall budget, with a sub-budget per stage that can stall. */
+object YoutubeWebStages {
+    /** The whole leg, the wall wait included: four minutes, then it fails honestly. */
+    const val LEG_BUDGET_MS = 240_000L
+
+    /** Waiting for one page load before the state polls take over the story. */
+    const val LOAD_BUDGET_MS = 20_000L
+
+    /** Trying to start the video on our own before the screen asks for a tap. */
+    const val TAP_AFTER_MS = 8_000L
+
+    /** The embed page gets this long to grow a player before the watch page is tried. */
+    const val EMBED_GIVE_UP_MS = 12_000L
+
+    /** The wall round's wait, itself capped by whatever of the budget remains. */
+    const val USER_TIMEOUT_MS = 120_000L
+
+    /** Everything the stage machine is allowed to know. The session fills it in each poll. */
+    data class Facts(
+        val cancelled: Boolean = false,
+        val done: Boolean = false,
+        val failed: Boolean = false,
+        val wallWaiting: Boolean = false,
+        val fetching: Boolean = false,
+        val pageLoaded: Boolean = false,
+        val playbackVerified: Boolean = false,
+        val msSinceLoad: Long = 0L,
+        val elapsedMs: Long = 0L,
+        val budgetMs: Long = LEG_BUDGET_MS,
+    )
+
+    /**
+     * The budget binds the WAITING, not a fetch already moving: once a
+     * download or an assembly is under way, its own per-request timeouts
+     * and the bytes on screen are the discipline.
+     */
+    fun budgetExpired(f: Facts): Boolean = !f.done && !f.fetching && f.elapsedMs > f.budgetMs
+
+    fun stage(f: Facts): YtWebStage = when {
+        f.cancelled -> YtWebStage.CANCELLED
+        f.done -> YtWebStage.DONE
+        f.failed -> YtWebStage.FAILED
+        f.wallWaiting -> YtWebStage.WALL
+        f.fetching -> YtWebStage.FETCHING
+        !f.pageLoaded -> YtWebStage.LOADING
+        f.playbackVerified -> YtWebStage.WAITING_FOR_AUDIO
+        f.msSinceLoad >= TAP_AFTER_MS -> YtWebStage.TAP_TO_PLAY
+        else -> YtWebStage.STARTING
+    }
+}
+
+/** What one state poll read off the page: is there a player, and is it playing? */
+internal data class YtPlayerState(
+    val hasApi: Boolean,
+    val apiState: Int?,
+    val hasVideo: Boolean,
+    val videoPaused: Boolean,
+    val videoTimeSec: Double,
+    val readyState: Int,
+) {
+    /** Playing, by either witness: the player API's PLAYING (1), or the video element itself running. */
+    val playing: Boolean get() = apiState == 1 || (hasVideo && !videoPaused && videoTimeSec > 0.0)
+}
+
+/** A state poll's JSON → its facts; null when the page answered nothing readable. */
+internal fun parsePlayerState(json: String?): YtPlayerState? {
+    if (json.isNullOrBlank()) return null
+    val o = runCatching { JSONObject(json) }.getOrNull() ?: return null
+    return YtPlayerState(
+        hasApi = o.optBoolean("api"),
+        apiState = if (o.has("state") && !o.isNull("state")) o.optInt("state") else null,
+        hasVideo = o.optBoolean("video"),
+        videoPaused = o.optBoolean("paused", true),
+        videoTimeSec = o.optDouble("t", 0.0),
+        readyState = o.optInt("rs"),
+    )
+}
+
+/** The page resource log's answer (a JSON array of addresses) → the addresses; empty on anything else. */
+internal fun parseResourceUrls(json: String?): List<String> {
+    if (json.isNullOrBlank()) return emptyList()
+    val a = runCatching { org.json.JSONArray(json) }.getOrNull() ?: return emptyList()
+    return (0 until a.length()).mapNotNull { i -> a.optString(i).takeIf { it.isNotBlank() } }
+}
+
+/**
+ * The leg's journal: where its wait went, kept as it goes and rendered
+ * into the readout's webview leg at the end — so the state "page loaded,
+ * video playing, nothing assembling" carries its own evidence (which
+ * page, whether playback ever verified, what the in-page answer held,
+ * how many requests each ear heard, whether a plan formed) instead of a
+ * bare failure line.
+ */
+internal class YtWebJournal {
+    var pageKind = "embed"
+    var watchFallback = false
+    var pageLoadedMs: Long? = null
+    var playbackVerifiedMs: Long? = null
+    val playHooks = LinkedHashSet<String>()
+    var tapPromptShown = false
+    var responseFound = false
+    var responsePlayability = ""
+    var responseFormats = "not read"
+    var directOffered = false
+    var totalPieces = 0
+    var interceptorPieces = 0
+    var resourcePieces = 0
+    var audioPieces = 0
+    var planNote = "none formed"
+    var endStage = ""
+    var elapsedMs = 0L
+
+    fun summary(outcome: String): String = buildString {
+        append("page: $pageKind")
+        if (watchFallback) append(" (the embed page grew no player; fell back to the watch page)")
+        append("; page loaded: ${pageLoadedMs?.let { "yes, at ${it / 1000}s" } ?: "never"}")
+        append(
+            "; playback: ${
+                playbackVerifiedMs?.let {
+                    "verified at ${it / 1000}s (start hooks tried: ${playHooks.joinToString("+").ifBlank { "none" }})"
+                } ?: "never verified"
+            }",
+        )
+        if (tapPromptShown) append("; the tap instruction was shown")
+        append(
+            "; in-page response: ${
+                if (responseFound) {
+                    "found — playability ${responsePlayability.ifBlank { "?" }}, formats: $responseFormats"
+                } else {
+                    "never found"
+                }
+            }",
+        )
+        append(
+            "; requests observed: $totalPieces media " +
+                "($interceptorPieces via the request watcher, $resourcePieces via the page's resource log), " +
+                "$audioPieces of them audio",
+        )
+        append("; plan: $planNote")
+        append("; ended in stage ${endStage.ifBlank { "?" }} after ${elapsedMs / 1000}s — $outcome")
+    }
+}
+
+/** The player's own response object, as JSON: its API first, the page's initial response behind it. */
+internal const val YT_PLAYER_RESPONSE_JS = """
+    (function(){try{var p=document.getElementById('movie_player');
+    if(p&&p.getPlayerResponse){return JSON.stringify(p.getPlayerResponse());}}catch(e){}
+    try{if(window.ytInitialPlayerResponse){return JSON.stringify(window.ytInitialPlayerResponse);}}catch(e){}
+    return null;})()
+"""
+
+/** Starts playback: the player's own API first, the video element behind it. Returns the hooks that fired. */
+internal const val YT_START_JS = """
+    (function(){var out=[];
+    try{var p=document.getElementById('movie_player');
+    if(p&&p.playVideo){p.playVideo();out.push('api');}}catch(e){}
+    try{var v=document.querySelector('video');
+    if(v&&v.paused){v.muted=true;v.play();out.push('video');}}catch(e){}
+    return out.join(',');})()
+"""
+
+/** The player's state, sampled: the leg's proof of whether anything is playing, and of the page being alive at all. */
+internal const val YT_STATE_JS = """
+    (function(){var r={api:false,state:null,video:false,paused:true,t:0,rs:0};
+    try{var p=document.getElementById('movie_player');
+    if(p&&p.getPlayerState){r.api=true;var s=p.getPlayerState();r.state=(typeof s==='number')?s:null;}}catch(e){}
+    try{var v=document.querySelector('video');
+    if(v){r.video=true;r.paused=!!v.paused;r.t=v.currentTime||0;r.rs=v.readyState||0;}}catch(e){}
+    return JSON.stringify(r);})()
+"""
+
+/** The page's resource log: every media address the page fetched — the service worker's fetches included. */
+internal const val YT_RESOURCE_URLS_JS = """
+    (function(){try{var es=performance.getEntriesByType('resource');var out=[];
+    for(var i=0;i<es.length;i++){var n=es[i].name;if(n&&n.indexOf('googlevideo.com')>-1)out.push(n);}
+    return JSON.stringify(out);}catch(e){return null;}})()
+"""
+
+/** Widens the page's resource log before the player's fetches can roll it over. */
+internal const val YT_RAISE_BUFFER_JS = """
+    (function(){try{performance.setResourceTimingBufferSize(1000);}catch(e){}return null;})()
+"""
+
+/** The page's visible text, sampled: the wall check reads it. */
+internal const val YT_PAGE_PROBE_JS = """
+    (function(){var b='';try{b=(document.body&&document.body.innerText||'').slice(0,1500);}catch(e){}
+    return JSON.stringify({title:document.title||'',text:b});})()
+"""
+
 /**
  * One video's WebView audio leg, in the Amazon read session's shape: owns
  * the WebView that plays the video and the leg itself ([run]). The import
@@ -354,6 +573,21 @@ internal fun youtubePageWall(text: String): Boolean {
  * [Phase.NEEDS_USER]; the user clears it on YouTube's own page, in this
  * same WebView (the app never sees a password), taps Continue, and the leg
  * tries once more.
+ *
+ * v42 reshaped the leg around what the phone reported on 2026-12-03: the
+ * video playing in the window while the import never completed. The page
+ * is now the embed player — the one page built to fit a frame, where the
+ * watch page rendered wider than the dialog — with the watch page as a
+ * one-time fallback if the embed grows no player. Playback is STARTED on
+ * every poll and VERIFIED off the player's own state (v41 nudged once,
+ * early, at the desktop player's hook, and never checked whether anything
+ * played). The leg listens with two ears: the request watcher, and the
+ * page's own resource log — the mobile site's media fetches run through
+ * its service worker, whose requests the watcher cannot see. The wait
+ * runs as named stages ([YtWebStage]) under one four-minute budget with
+ * a sub-budget per stage, the status line names the current stage, and
+ * the journal ([YtWebJournal]) records where the wait went, so a stall
+ * is convictable from one readout screenshot.
  */
 @SuppressLint("SetJavaScriptEnabled")
 class YoutubeWebAudioSession(
@@ -366,7 +600,11 @@ class YoutubeWebAudioSession(
     var phase by mutableStateOf(Phase.LOADING)
         private set
 
-    /** Player media requests captured so far, and the audio assembly's progress. */
+    /** The leg's stage right now — the dialog's status line names it, never a bare spinner. */
+    var stage by mutableStateOf(YtWebStage.LOADING)
+        private set
+
+    /** Player media requests heard so far (either ear), and the audio fetch's progress. */
     var capturedCount by mutableStateOf(0)
         private set
     var assembledBytes by mutableStateOf(0L)
@@ -380,17 +618,22 @@ class YoutubeWebAudioSession(
 
     private val cancelled = AtomicBoolean(false)
     private val pieces = Collections.synchronizedList(ArrayList<YtCapturedPiece>())
+    private val resourceSeen = HashSet<String>()
+    private var resourcePieces = 0
     private var loadGate: CompletableDeferred<Boolean>? = null
     private var continueGate: CompletableDeferred<Unit>? = null
     private var legRecorded = false
-    private var inPagePlayability = ""
-    private var inPageDirect = false
+    private var legStartedAt = 0L
+    private val journal = YtWebJournal()
 
     val webView: WebView = WebView(context).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         // The player must be able to start on its own: its requests are the leg's ears.
         settings.mediaPlaybackRequiresUserGesture = false
+        // The embed page is built to fit its frame; honour its viewport so it does.
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
         webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 loadGate?.complete(true)
@@ -452,6 +695,7 @@ class YoutubeWebAudioSession(
 
     suspend fun run(): YtWebAudioFile? {
         if (phase != Phase.LOADING) return null
+        legStartedAt = System.currentTimeMillis()
         return try {
             withContext(Dispatchers.Main) { runOnMain() }
         } catch (e: CancellationException) {
@@ -467,28 +711,114 @@ class YoutubeWebAudioSession(
 
     private suspend fun runOnMain(): YtWebAudioFile? {
         val dir = File(context.cacheDir, "youtube-import").apply { mkdirs() }
-        loadGate = CompletableDeferred()
-        webView.loadUrl("https://www.youtube.com/watch?v=$videoId")
-        withTimeoutOrNull(LOAD_TIMEOUT_MS) { loadGate?.await() }
-        var deadline = System.currentTimeMillis() + TOTAL_CAP_MS
+        val t0 = legStartedAt
+        val deadline = t0 + YoutubeWebStages.LEG_BUDGET_MS
+        var pageLoaded = false
+        var pageLoadedAt = 0L
+        var playbackVerified = false
+        var fetching = false
         var userRounds = 0
-        var nudged = false
         var directTried = false
         var inPage: YtPlayerInfo? = null
-        while (System.currentTimeMillis() < deadline) {
-            if (cancelled.get()) { phase = Phase.CANCELLED; return null }
+        var switchedToWatch = false
+        var bufferRaised = false
+
+        fun facts() = YoutubeWebStages.Facts(
+            cancelled = cancelled.get(),
+            done = phase == Phase.DONE,
+            failed = phase == Phase.FAILED,
+            wallWaiting = phase == Phase.NEEDS_USER,
+            fetching = fetching,
+            pageLoaded = pageLoaded,
+            playbackVerified = playbackVerified,
+            msSinceLoad = if (pageLoadedAt > 0) System.currentTimeMillis() - pageLoadedAt else 0L,
+            elapsedMs = System.currentTimeMillis() - t0,
+        )
+
+        fun refreshStage() {
+            stage = YoutubeWebStages.stage(facts())
+            if (stage == YtWebStage.TAP_TO_PLAY) journal.tapPromptShown = true
+        }
+
+        suspend fun loadPage(url: String) {
+            loadGate = CompletableDeferred()
+            webView.loadUrl(url)
+            withTimeoutOrNull(YoutubeWebStages.LOAD_BUDGET_MS) { loadGate?.await() }
+        }
+
+        loadPage(youtubeEmbedUrl(videoId))
+        while (true) {
+            if (cancelled.get()) {
+                phase = Phase.CANCELLED
+                recordLeg("cancelled by the user")
+                return null
+            }
+            refreshStage()
+            if (YoutubeWebStages.budgetExpired(facts())) {
+                fail(stallDetail(pageLoaded, playbackVerified))
+                return null
+            }
+            // The player's state: the page's own report of whether anything
+            // is playing — the fact the whole leg turns on.
+            val playerState = parsePlayerState(runJs(js, YT_STATE_JS, EVAL_TIMEOUT_MS))
+            if (playerState != null) {
+                if (!pageLoaded) {
+                    pageLoaded = true
+                    pageLoadedAt = System.currentTimeMillis()
+                    journal.pageLoadedMs = pageLoadedAt - t0
+                }
+                if (!bufferRaised) {
+                    bufferRaised = true
+                    runJs(js, YT_RAISE_BUFFER_JS, EVAL_TIMEOUT_MS)
+                }
+                if (playerState.playing) {
+                    if (!playbackVerified) {
+                        playbackVerified = true
+                        journal.playbackVerifiedMs = System.currentTimeMillis() - t0
+                    }
+                } else {
+                    // Start it — every poll, not once: a start issued before
+                    // the player is ready is a start wasted, and v41's single
+                    // early nudge at the desktop hook is part of why its leg
+                    // sat silent. If the starts keep missing, the stage
+                    // machine puts the tap instruction on screen.
+                    runJs(js, YT_START_JS, EVAL_TIMEOUT_MS)
+                        ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                        ?.forEach { journal.playHooks += it }
+                }
+            }
+            // The embed page never grew a player (embedding refused, or the
+            // page shape moved): the watch page gets its chance, once.
+            if (!switchedToWatch && pageLoaded &&
+                System.currentTimeMillis() - pageLoadedAt >= YoutubeWebStages.EMBED_GIVE_UP_MS &&
+                (playerState == null || (!playerState.hasVideo && !playerState.hasApi))
+            ) {
+                switchedToWatch = true
+                journal.pageKind = "watch"
+                journal.watchFallback = true
+                loadPage(youtubeWatchUrl(videoId))
+                continue
+            }
             // The in-page player response: the player's own facts, read
             // through the bridge and parsed by the ladder's own parser.
-            val raw = runJs(js, PLAYER_RESPONSE_JS, EVAL_TIMEOUT_MS)
+            val raw = runJs(js, YT_PLAYER_RESPONSE_JS, EVAL_TIMEOUT_MS)
             val info = raw?.let { runCatching { YoutubeInnertube.parsePlayer(JSONObject(it)) }.getOrNull() }
             if (info != null) {
                 inPage = info
-                inPagePlayability = info.playability
+                journal.responseFound = true
+                journal.responsePlayability = info.playability
                 val direct = info.audio
+                journal.responseFormats = when {
+                    direct != null -> "a direct audio url (itag ${direct.itag})"
+                    info.cipherOnly -> "signature-locked only"
+                    else -> "no audio formats"
+                }
                 if (!directTried && direct != null && YoutubeSplit.extForMime(direct.mimeType).isNotEmpty()) {
                     directTried = true
-                    inPageDirect = true
+                    journal.directOffered = true
+                    fetching = true
                     phase = Phase.FETCHING
+                    refreshStage()
                     val file = File(dir, "$videoId-web-${direct.itag}.part")
                     val ok = withContext(Dispatchers.IO) {
                         YoutubeDownload.download(direct.url, file, direct.contentLength, cancelled) { done, total ->
@@ -496,21 +826,38 @@ class YoutubeWebAudioSession(
                             if (total > 0) expectedBytes = total
                         }
                     }
-                    if (cancelled.get()) { phase = Phase.CANCELLED; return null }
+                    fetching = false
+                    if (cancelled.get()) {
+                        phase = Phase.CANCELLED
+                        recordLeg("cancelled by the user")
+                        return null
+                    }
                     if (ok) {
                         readout.audioLeg = "webview (in-page direct url)"
-                        recordLeg("in-page answer offered a direct audio url (itag ${direct.itag}), downloaded whole")
                         phase = Phase.DONE
+                        stage = YtWebStage.DONE
+                        recordLeg("the in-page answer offered a direct audio url (itag ${direct.itag}), downloaded whole")
                         return YtWebAudioFile(file, direct.mimeType)
                     }
                     // The direct fetch died: the capture route below is still open.
                     phase = Phase.LOADING
                 }
             }
-            // The player's own requests: assemble the audio track from them
-            // once a whole track can honestly be planned.
+            // The page's resource log: the second ear. The request watcher
+            // cannot see fetches the mobile site's service worker makes;
+            // the page's own log of what it fetched can.
+            for (url in parseResourceUrls(runJs(js, YT_RESOURCE_URLS_JS, EVAL_TIMEOUT_MS))) {
+                if (!resourceSeen.add(url)) continue
+                val piece = YoutubeWebCapture.parsePiece(url) ?: continue
+                pieces += piece
+                resourcePieces++
+                capturedCount = pieces.size
+            }
+            // The player's requests, from either ear: assemble the audio
+            // track once a whole track can honestly be planned.
             val snapshot = synchronized(pieces) { pieces.toList() }
             val audioPieces = YoutubeWebCapture.selectAudio(snapshot)
+            journal.audioPieces = audioPieces.size
             if (audioPieces.isNotEmpty()) {
                 val itag = audioPieces.first().itag
                 // The track's stated length: the in-page answer's, when its
@@ -518,67 +865,92 @@ class YoutubeWebAudioSession(
                 // pieces' own clen when this is null.
                 val total = inPage?.takeIf { it.audio?.itag == itag }?.audio?.contentLength
                 val plan = YoutubeWebCapture.plan(audioPieces, total)
+                journal.planNote = when {
+                    plan is YtAssemblyPlan.Ranged ->
+                        "ranged plan over ${plan.expectedBytes} bytes in ${plan.steps.size} steps (itag $itag)"
+                    plan is YtAssemblyPlan.Sequenced ->
+                        "sequenced plan over ${plan.expectedBytes} bytes from ${plan.urls.size} pieces (itag $itag)"
+                    audioPieces.none { it.contentLength != null } && total == null ->
+                        "no plan — the pieces state no track length to check a haul against"
+                    else -> "no plan formed"
+                }
                 if (plan != null) {
+                    fetching = true
                     phase = Phase.FETCHING
+                    refreshStage()
                     expectedBytes = plan.expectedBytes ?: 0
                     val mime = audioPieces.first().mimeType
                     val file = File(dir, "$videoId-web-$itag.part")
                     val ua = webView.settings.userAgentString
                     val ok = assemblePlanned(plan, file, ua)
-                    if (cancelled.get()) { phase = Phase.CANCELLED; return null }
+                    fetching = false
+                    if (cancelled.get()) {
+                        phase = Phase.CANCELLED
+                        recordLeg("cancelled by the user")
+                        return null
+                    }
                     if (ok) {
                         readout.audioLeg = when (plan) {
                             is YtAssemblyPlan.Ranged -> "webview (captured ranges)"
                             is YtAssemblyPlan.Sequenced ->
                                 if (plan.sqTemplate != null) "webview (captured segments)" else "webview (captured stream)"
                         }
+                        phase = Phase.DONE
+                        stage = YtWebStage.DONE
                         recordLeg(
-                            "captured ${snapshot.size} player requests, ${audioPieces.size} of them audio (itag $itag); " +
+                            "heard ${snapshot.size} player requests, ${audioPieces.size} of them audio (itag $itag); " +
                                 "assembled ${file.length()} bytes ${if (plan is YtAssemblyPlan.Ranged) "by byte ranges" else "from segments"}",
                         )
-                        phase = Phase.DONE
                         return YtWebAudioFile(file, mime)
                     }
-                    fail("the player's audio stream was seen but could not be assembled whole")
+                    fail("the player's audio stream was heard but could not be assembled whole")
                     return null
                 }
+            } else if (snapshot.isNotEmpty()) {
+                journal.planNote = "no plan — requests were heard, none of them cuttable audio"
             }
-            // Start the player if it is sitting paused: its requests are the leg's ears.
-            if (!nudged && info != null) {
-                runJs(js, PLAY_JS, EVAL_TIMEOUT_MS)
-                nudged = true
-            }
-            // A wall a tap can clear gets one user round: the page is on
-            // screen at full size; the user clears it there, taps Continue,
-            // and the leg reads once more before giving up.
+            // A wall a tap can clear gets one user round, inside the same
+            // budget: the page is on screen; the user clears it there, taps
+            // Continue, and the leg reads once more before giving up.
             if (userRounds == 0) {
-                val probe = runJs(js, PAGE_PROBE_JS, EVAL_TIMEOUT_MS)
+                val probe = runJs(js, YT_PAGE_PROBE_JS, EVAL_TIMEOUT_MS)
                 val text = probe?.let { runCatching { JSONObject(it).optString("text") }.getOrNull() }.orEmpty()
                 if (youtubePageWall(text)) {
                     phase = Phase.NEEDS_USER
+                    refreshStage()
                     val gate = CompletableDeferred<Unit>().also { continueGate = it }
-                    withTimeoutOrNull(USER_TIMEOUT_MS) { gate.await() }
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining > 0) {
+                        withTimeoutOrNull(minOf(YoutubeWebStages.USER_TIMEOUT_MS, remaining)) { gate.await() }
+                    }
                     continueGate = null
-                    if (cancelled.get()) { phase = Phase.CANCELLED; return null }
+                    if (cancelled.get()) {
+                        phase = Phase.CANCELLED
+                        recordLeg("cancelled by the user")
+                        return null
+                    }
                     phase = Phase.LOADING
                     userRounds++
-                    deadline = maxOf(deadline, System.currentTimeMillis() + TOTAL_CAP_MS / 2)
                     continue
                 }
             }
+            refreshStage()
             delay(POLL_MS)
         }
-        fail(
-            when {
-                inPagePlayability.isNotBlank() && inPagePlayability != "OK" ->
-                    "the video's own player states this video as ${inPagePlayability.lowercase().replace('_', ' ')} too"
-                pieces.isEmpty() ->
-                    "the video's own player never asked for any audio"
-                else ->
-                    "the video's own player offered no whole audio track"
-            },
-        )
-        return null
+    }
+
+    /** Why a stalled leg stopped, from the journal's own facts — never a guess. */
+    private fun stallDetail(pageLoaded: Boolean, playbackVerified: Boolean): String {
+        val snapshot = synchronized(pieces) { pieces.toList() }
+        return when {
+            journal.responseFound && journal.responsePlayability.isNotBlank() &&
+                journal.responsePlayability != "OK" ->
+                "the video's own player states this video as ${journal.responsePlayability.lowercase().replace('_', ' ')} too"
+            !pageLoaded -> "the video's page never finished loading"
+            !playbackVerified -> "the video never started playing in its player"
+            snapshot.isEmpty() -> "the video played, but no audio stream could be heard from it"
+            else -> "the video's own player offered no whole audio track"
+        }
     }
 
     /** The plan's fetches, with the WebView's own agent: the addresses are the player's, the session is this device's. */
@@ -612,52 +984,34 @@ class YoutubeWebAudioSession(
         if (legRecorded) return
         legRecorded = true
         val snapshot = synchronized(pieces) { pieces.toList() }
+        journal.totalPieces = snapshot.size
+        journal.interceptorPieces = snapshot.size - resourcePieces
+        journal.resourcePieces = resourcePieces
+        if (journal.endStage.isBlank()) journal.endStage = stage.name
+        if (legStartedAt > 0) journal.elapsedMs = System.currentTimeMillis() - legStartedAt
         readout.legs += YoutubeLeg(
             label = "webview page",
-            url = "youtube.com/watch?v=$videoId",
+            url = if (journal.pageKind == "embed") {
+                "youtube.com/embed/$videoId"
+            } else {
+                "youtube.com/watch?v=$videoId"
+            },
             http = null,
             bytes = 0,
-            facts = "in-page playability ${inPagePlayability.ifBlank { "?" }}, " +
-                "direct audio ${if (inPageDirect) "offered" else "not offered"}, " +
-                "captured ${snapshot.size} media requests " +
-                "(${snapshot.count { it.mimeType.startsWith("audio") }} audio) — $outcome",
+            facts = journal.summary(outcome),
         )
     }
 
-    /** Lands the leg on failure, with its facts recorded for the readout. */
+    /** Lands the leg on failure, with its journal recorded for the readout. */
     private fun fail(detail: String) {
         failureDetail = detail
+        journal.endStage = stage.name
         recordLeg("no audio: $detail")
         phase = Phase.FAILED
     }
 
     private companion object {
-        const val LOAD_TIMEOUT_MS = 20_000L
-        const val TOTAL_CAP_MS = 90_000L
-        const val USER_TIMEOUT_MS = 180_000L
         const val POLL_MS = 1_500L
         const val EVAL_TIMEOUT_MS = 4_000L
-
-        /** The player's own response object, as JSON: its API first, the page's initial response behind it. */
-        const val PLAYER_RESPONSE_JS = """
-            (function(){try{var p=document.getElementById('movie_player');
-            if(p&&p.getPlayerResponse){return JSON.stringify(p.getPlayerResponse());}}catch(e){}
-            try{if(window.ytInitialPlayerResponse){return JSON.stringify(window.ytInitialPlayerResponse);}}catch(e){}
-            return null;})()
-        """
-
-        /** Starts playback if the player is up: its media requests are what the leg listens for. */
-        const val PLAY_JS = """
-            (function(){try{var p=document.getElementById('movie_player');
-            if(p&&p.playVideo){p.playVideo();return 'api';}}catch(e){}
-            var v=document.querySelector('video');
-            if(v){v.muted=true;v.play();return 'video';}return null;})()
-        """
-
-        /** The page's visible text, sampled: the wall check reads it. */
-        const val PAGE_PROBE_JS = """
-            (function(){var b='';try{b=(document.body&&document.body.innerText||'').slice(0,1500);}catch(e){}
-            return JSON.stringify({title:document.title||'',text:b});})()
-        """
     }
 }

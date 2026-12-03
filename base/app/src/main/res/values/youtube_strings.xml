@@ -6,6 +6,12 @@
     <string name="youtube_import_web_fetching">Getting the audio from the video\'s own player…</string>
     <string name="youtube_import_web_wall">YouTube is showing a check or a sign-in on its own page below. Clear it there, then tap Continue.</string>
     <string name="youtube_import_web_continue">Continue</string>
+    <string name="youtube_import_web_loading">Loading the video\'s player…</string>
+    <string name="youtube_import_web_starting">Starting the video…</string>
+    <string name="youtube_import_web_listening">The video is playing — listening for its audio…</string>
+    <string name="youtube_import_web_capturing">Capturing the audio from the playing video… %1$d requests heard so far</string>
+    <string name="youtube_import_web_tap">Tap the video to start it playing — Scadify takes the audio from the playing video.</string>
+    <string name="youtube_import_web_saving">Saving the video\'s audio…</string>
     <string name="youtube_import_downloading">Downloading the video\'s audio… %1$d%%</string>
     <string name="youtube_import_downloading_unknown">Downloading the video\'s audio…</string>
     <string name="youtube_import_cutting">Cutting the songs… %1$d of %2$d — %3$s</string>
