@@ -226,4 +226,164 @@ class YoutubeWebAudioTest {
         assertEquals("m4a", YoutubeSplit.extForMime(YtWebAudioFile(File("x"), "audio/mp4").mimeType))
         assertEquals("webm", YoutubeSplit.extForMime(YtWebAudioFile(File("x"), "audio/webm").mimeType))
     }
+
+    // ---- The v42 stage machine ----
+
+    private fun facts(
+        pageLoaded: Boolean = false,
+        playbackVerified: Boolean = false,
+        msSinceLoad: Long = 0L,
+        elapsedMs: Long = 0L,
+        wallWaiting: Boolean = false,
+        fetching: Boolean = false,
+        done: Boolean = false,
+        failed: Boolean = false,
+        cancelled: Boolean = false,
+    ) = YoutubeWebStages.Facts(
+        cancelled = cancelled, done = done, failed = failed, wallWaiting = wallWaiting,
+        fetching = fetching, pageLoaded = pageLoaded, playbackVerified = playbackVerified,
+        msSinceLoad = msSinceLoad, elapsedMs = elapsedMs,
+    )
+
+    @Test fun theStageNamesLoadingThenStarting() {
+        assertEquals(YtWebStage.LOADING, YoutubeWebStages.stage(facts()))
+        assertEquals(YtWebStage.STARTING, YoutubeWebStages.stage(facts(pageLoaded = true, msSinceLoad = 1_000)))
+    }
+
+    @Test fun unverifiedPlaybackPastTheGraceAsksForATap() {
+        // Before the grace: still "starting". At it: the tap instruction.
+        assertEquals(
+            YtWebStage.STARTING,
+            YoutubeWebStages.stage(facts(pageLoaded = true, msSinceLoad = YoutubeWebStages.TAP_AFTER_MS - 1)),
+        )
+        assertEquals(
+            YtWebStage.TAP_TO_PLAY,
+            YoutubeWebStages.stage(facts(pageLoaded = true, msSinceLoad = YoutubeWebStages.TAP_AFTER_MS)),
+        )
+        // Verified playback ends the asking, however long it took.
+        assertEquals(
+            YtWebStage.WAITING_FOR_AUDIO,
+            YoutubeWebStages.stage(
+                facts(pageLoaded = true, playbackVerified = true, msSinceLoad = YoutubeWebStages.TAP_AFTER_MS * 3),
+            ),
+        )
+    }
+
+    @Test fun wallAndFetchAndTerminalStagesOutrankTheWait() {
+        val waiting = facts(pageLoaded = true, playbackVerified = true, msSinceLoad = 60_000, elapsedMs = 70_000)
+        assertEquals(YtWebStage.WALL, YoutubeWebStages.stage(waiting.copy(wallWaiting = true)))
+        assertEquals(YtWebStage.FETCHING, YoutubeWebStages.stage(waiting.copy(fetching = true)))
+        assertEquals(YtWebStage.DONE, YoutubeWebStages.stage(waiting.copy(done = true, fetching = true)))
+        assertEquals(YtWebStage.FAILED, YoutubeWebStages.stage(waiting.copy(failed = true)))
+        assertEquals(YtWebStage.CANCELLED, YoutubeWebStages.stage(waiting.copy(cancelled = true, failed = true)))
+    }
+
+    @Test fun theBudgetBindsTheWaitingNotAFetchAlreadyMoving() {
+        val over = YoutubeWebStages.LEG_BUDGET_MS + 1
+        assertTrue(YoutubeWebStages.budgetExpired(facts(pageLoaded = true, playbackVerified = true, elapsedMs = over)))
+        assertFalse(YoutubeWebStages.budgetExpired(facts(pageLoaded = true, elapsedMs = over - 1)))
+        // A download/assembly under way is progress, not a stall: exempt.
+        assertFalse(YoutubeWebStages.budgetExpired(facts(fetching = true, elapsedMs = over * 2)))
+        assertFalse(YoutubeWebStages.budgetExpired(facts(done = true, elapsedMs = over * 2)))
+    }
+
+    // ---- The v42 page and its hooks ----
+
+    @Test fun theLegLoadsTheEmbedPlayerWithAutoplay() {
+        val url = youtubeEmbedUrl("jkd_EW-0IE0")
+        assertTrue(url.startsWith("https://www.youtube.com/embed/jkd_EW-0IE0"))
+        assertTrue(url.contains("autoplay=1"))
+        assertTrue(url.contains("playsinline=1"))
+        assertEquals("https://www.youtube.com/watch?v=jkd_EW-0IE0", youtubeWatchUrl("jkd_EW-0IE0"))
+    }
+
+    @Test fun theStartHookTriesThePlayerApiThenTheVideoElement() {
+        assertTrue(YT_START_JS.contains("movie_player"))
+        assertTrue(YT_START_JS.contains("playVideo"))
+        assertTrue(YT_START_JS.contains("querySelector('video')"))
+        assertTrue(YT_START_JS.contains(".play()"))
+    }
+
+    @Test fun theStatePollReadsBothWitnesses() {
+        assertTrue(YT_STATE_JS.contains("getPlayerState"))
+        assertTrue(YT_STATE_JS.contains("querySelector('video')"))
+        assertTrue(YT_STATE_JS.contains("currentTime"))
+        assertTrue(YT_RESOURCE_URLS_JS.contains("getEntriesByType('resource')"))
+        assertTrue(YT_RESOURCE_URLS_JS.contains("googlevideo.com"))
+    }
+
+    @Test fun playerStateParsesAndDecidesPlaying() {
+        val apiPlaying = parsePlayerState("""{"api":true,"state":1,"video":true,"paused":false,"t":12.5,"rs":4}""")!!
+        assertTrue(apiPlaying.hasApi)
+        assertEquals(1, apiPlaying.apiState)
+        assertTrue(apiPlaying.playing)
+        // The element alone, running, is proof enough (the mobile player's shape).
+        val elementPlaying = parsePlayerState("""{"api":false,"state":null,"video":true,"paused":false,"t":3.0,"rs":3}""")!!
+        assertNull(elementPlaying.apiState)
+        assertTrue(elementPlaying.playing)
+        // Paused or untouched: not playing.
+        assertFalse(parsePlayerState("""{"api":true,"state":2,"video":true,"paused":true,"t":0,"rs":0}""")!!.playing)
+        assertFalse(parsePlayerState("""{"api":false,"state":null,"video":false,"paused":true,"t":0,"rs":0}""")!!.playing)
+        // Nothing readable: no state at all.
+        assertNull(parsePlayerState(null))
+        assertNull(parsePlayerState(""))
+        assertNull(parsePlayerState("not json"))
+    }
+
+    @Test fun resourceUrlsParseAndFilterNothingThemselves() {
+        val urls = parseResourceUrls(
+            """["https://rr1.googlevideo.com/videoplayback?itag=140","https://i.ytimg.com/vi/x/hq.jpg"]""",
+        )
+        assertEquals(2, urls.size)
+        // The googlevideo filter lives in the script; the parse keeps what it is given,
+        // and the capture parser (parsePiece) is what rejects non-media addresses.
+        assertEquals("https://i.ytimg.com/vi/x/hq.jpg", urls[1])
+        assertTrue(parseResourceUrls(null).isEmpty())
+        assertTrue(parseResourceUrls("{}").isEmpty())
+        assertTrue(parseResourceUrls("[]").isEmpty())
+    }
+
+    // ---- The v42 journal (the readout's per-stage record) ----
+
+    @Test fun theJournalRecordsWhereTheWaitWent() {
+        val j = YtWebJournal()
+        j.pageLoadedMs = 3_000
+        j.playbackVerifiedMs = 9_000
+        j.playHooks += "api"
+        j.responseFound = true
+        j.responsePlayability = "OK"
+        j.responseFormats = "signature-locked only"
+        j.totalPieces = 14
+        j.interceptorPieces = 0
+        j.resourcePieces = 14
+        j.audioPieces = 11
+        j.planNote = "no plan — the pieces state no track length to check a haul against"
+        j.endStage = "WAITING_FOR_AUDIO"
+        j.elapsedMs = 240_000
+        val s = j.summary("no audio: the video's own player offered no whole audio track")
+        assertTrue(s.contains("page: embed"))
+        assertTrue(s.contains("page loaded: yes, at 3s"))
+        assertTrue(s.contains("playback: verified at 9s (start hooks tried: api)"))
+        assertTrue(s.contains("in-page response: found — playability OK, formats: signature-locked only"))
+        assertTrue(s.contains("requests observed: 14 media (0 via the request watcher, 14 via the page's resource log), 11 of them audio"))
+        assertTrue(s.contains("plan: no plan"))
+        assertTrue(s.contains("ended in stage WAITING_FOR_AUDIO after 240s"))
+    }
+
+    @Test fun theJournalNamesTheStallThatNeverStarted() {
+        val j = YtWebJournal()
+        j.pageKind = "watch"
+        j.watchFallback = true
+        j.pageLoadedMs = 2_000
+        j.tapPromptShown = true
+        j.endStage = "TAP_TO_PLAY"
+        j.elapsedMs = 240_000
+        val s = j.summary("no audio: the video never started playing in its player")
+        assertTrue(s.contains("page: watch"))
+        assertTrue(s.contains("fell back to the watch page"))
+        assertTrue(s.contains("playback: never verified"))
+        assertTrue(s.contains("the tap instruction was shown"))
+        assertTrue(s.contains("in-page response: never found"))
+        assertTrue(s.contains("requests observed: 0 media"))
+    }
 }
