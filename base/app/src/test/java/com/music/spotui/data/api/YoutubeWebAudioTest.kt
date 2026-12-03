@@ -386,4 +386,100 @@ class YoutubeWebAudioTest {
         assertTrue(s.contains("in-page response: never found"))
         assertTrue(s.contains("requests observed: 0 media"))
     }
+
+    // ---- The v43 embed shell and its refusal ----
+
+    @Test fun theEmbedLoadsThroughAShellOnTheEmbedsOwnOrigin() {
+        // The base the shell is served from is the embed's own https
+        // origin, so the iframe's request carries it as a Referer — the
+        // 2025 rule whose absence the embed answers with Error 153.
+        assertEquals("https://www.youtube.com", YOUTUBE_EMBED_BASE_URL)
+        val html = youtubeEmbedHtml("jkd_EW-0IE0")
+        assertTrue(html.contains("<iframe"))
+        // The iframe rides the embed address itself, id and parameters intact.
+        assertTrue(html.contains("src=\"${youtubeEmbedUrl("jkd_EW-0IE0")}\""))
+        assertTrue(html.contains("autoplay=1"))
+        assertTrue(html.contains("playsinline=1"))
+    }
+
+    @Test fun theScriptsLookInsideTheShellsIframe() {
+        // The player lives in the shell's iframe now; every hook must descend.
+        assertTrue(YT_STATE_JS.contains("contentDocument"))
+        assertTrue(YT_START_JS.contains("contentDocument"))
+        assertTrue(YT_PLAYER_RESPONSE_JS.contains("contentWindow"))
+        assertTrue(YT_RESOURCE_URLS_JS.contains("contentWindow"))
+        assertTrue(YT_PAGE_PROBE_JS.contains("contentDocument"))
+    }
+
+    @Test fun theConfigurationErrorIsReadOffThePagesOwnText() {
+        // Tyson's screenshot, as a page snapshot: the refusal triggers.
+        val refused = "YouTube\nVideo player configuration error\nError 153\nWatch video on YouTube\nLearn more"
+        assertTrue(youtubeEmbedConfigError(refused))
+        assertTrue(youtubeEmbedConfigError("error 153"))
+        // A healthy embed's furniture — titles, buttons — is not a refusal.
+        assertFalse(youtubeEmbedConfigError("cry | Cigarettes After Sex — pov: you're tired"))
+        assertFalse(youtubeEmbedConfigError("Subscribe  Share  Save"))
+        assertFalse(youtubeEmbedConfigError(""))
+    }
+
+    @Test fun aConfigurationErrorAbandonsTheEmbedAtOnce() {
+        // No waiting out the give-up clock: the error switches on sight,
+        // even with a player object present (the errored embed presents
+        // one — v42's trap) and the load just finished.
+        assertEquals(
+            EmbedSwitch.CONFIG_ERROR,
+            embedSwitch(onEmbed = true, configError = true, playerGrew = true, msSinceLoad = 500),
+        )
+        assertEquals(
+            EmbedSwitch.CONFIG_ERROR,
+            embedSwitch(onEmbed = true, configError = true, playerGrew = false, msSinceLoad = 0),
+        )
+    }
+
+    @Test fun aHealthyEmbedStaysAndAPlayerlessOneGetsItsClock() {
+        // A growing embed: no switch, however long it runs.
+        assertNull(
+            embedSwitch(
+                onEmbed = true, configError = false, playerGrew = true,
+                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS * 3,
+            ),
+        )
+        // No player yet, inside the grace: still waiting.
+        assertNull(
+            embedSwitch(
+                onEmbed = true, configError = false, playerGrew = false,
+                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS - 1,
+            ),
+        )
+        // No player at the give-up: the watch page's chance, as v42 ran it.
+        assertEquals(
+            EmbedSwitch.NO_PLAYER,
+            embedSwitch(
+                onEmbed = true, configError = false, playerGrew = false,
+                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS,
+            ),
+        )
+        // Already on the watch page: never a switch, whatever the text says.
+        assertNull(
+            embedSwitch(
+                onEmbed = false, configError = true, playerGrew = false,
+                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS * 2,
+            ),
+        )
+    }
+
+    @Test fun theJournalGivesTheEmbedItsOwnLine() {
+        val j = YtWebJournal()
+        j.pageKind = "watch"
+        j.watchFallback = true
+        j.embedOutcome = "error 153 at 4s → watch page"
+        j.endStage = "WAITING_FOR_AUDIO"
+        j.elapsedMs = 60_000
+        val s = j.summary("no audio: the video played, but no audio stream could be heard from it")
+        assertTrue(s.contains("embed: error 153 at 4s → watch page"))
+        // And a leg the embed served end to end says so.
+        val k = YtWebJournal()
+        k.embedOutcome = "loaded OK"
+        assertTrue(k.summary("done").contains("embed: loaded OK"))
+    }
 }
