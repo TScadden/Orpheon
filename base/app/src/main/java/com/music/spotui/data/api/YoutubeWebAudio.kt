@@ -42,9 +42,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * lets YouTube's own player create its valid session, and takes the audio
  * that player legitimately receives:
  *
- *  1. first, the in-page player response (the player's own API, or
- *     `ytInitialPlayerResponse`) is read through a JS bridge and parsed by
- *     the ladder's own parser ([YoutubeInnertube.parsePlayer]) — when it
+ *  1. first, the in-page LIVE player response (the running player's own
+ *     API — never the page's initial snapshot, which the playing player
+ *     does not refresh) is read through a JS bridge and parsed by the
+ *     ladder's own parser ([YoutubeInnertube.parsePlayer]) — when it
  *     offers an audio format with a direct URL, that URL is downloaded
  *     whole, exactly as a ladder offer is;
  *  2. failing that, the player's own googlevideo requests are watched
@@ -75,6 +76,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * ear (the page's resource log) for the service worker's fetches the
  * request watcher cannot see, named stages under one bounded budget, and
  * a journal that records where the wait went. See [YoutubeWebAudioSession].
+ *
+ * v45 (2026-12-03): the embed route then failed twice more on the phone —
+ * bare navigation refused with Error 153 (v42), and the shelled embed
+ * rendered pure black, a player-shaped hole with nothing to tap (v43).
+ * The route order inverts: the leg opens on the WATCH page — the one
+ * surface proven to render and play on Tyson's phone — with the shelled
+ * embed kept as ONE fallback attempt after the watch page reaches a
+ * terminal failure, inside the same budget. The in-page read now asks
+ * only the LIVE player object (the page's initial response is a dead
+ * snapshot the playing player never refreshes — v41's stall), and a
+ * surface with no verified playback and no request heard by the tap
+ * threshold is judged dead and left, instead of being waited out.
  */
 
 /** One request the page's player made for media: the facts the assembly needs, parsed from its address. */
@@ -397,29 +410,44 @@ internal fun youtubeEmbedConfigError(text: String): Boolean {
     return "video player configuration error" in t || "error 153" in t
 }
 
-/** Why the leg would leave the embed page for the watch page, if it would. */
-internal enum class EmbedSwitch { CONFIG_ERROR, NO_PLAYER }
+/** The pages the leg can run on, in the order it runs them. */
+internal enum class YtSurface(val label: String) {
+    WATCH("watch"),
+    EMBED("embed"),
+}
 
 /**
- * The embed page's verdict, from plain facts, so the decision is pinned
- * by unit tests and the session only keeps the facts honest: a
- * configuration error abandons the embed at once (the errored page still
- * presents a player object, so the no-player rule alone would sit in
- * STARTING against a player that will never play — v42's trap); a page
- * that simply grows no player gets the give-up clock, as v42 ran it.
- * Either way the switch is a page change inside the same leg — the
- * budgets never reset.
+ * The leg's route, as a value the tests can pin: the watch page first —
+ * the one surface proven to render and play on Tyson's phone (v41) — and
+ * the shelled embed exactly once behind it, as the fallback for a watch
+ * page that reaches a terminal failure. The embed led in v42/v43 and
+ * failed both times (Error 153, then a black unpainted player); it is
+ * not deleted, because a watch page can fail too, but it no longer leads.
  */
-internal fun embedSwitch(
-    onEmbed: Boolean,
-    configError: Boolean,
-    playerGrew: Boolean,
+internal val YT_SURFACE_ORDER: List<YtSurface> = listOf(YtSurface.WATCH, YtSurface.EMBED)
+
+/**
+ * A surface's death, from plain facts, so the decision is pinned by unit
+ * tests and the session only keeps the facts honest. A surface is dead
+ * when it is demonstrably not going to serve: it never answered at all
+ * within the load budget, or it loaded but by the tap threshold has
+ * produced neither verified playback nor a single request heard by
+ * either ear. v43's black embed is the shape this exists for: a
+ * player-shaped object was present, so the old no-player rule never
+ * fired, and the leg waited out its budget against a surface that was
+ * never going to play. A surface that plays, or is even heard from, is
+ * slow — not dead — and keeps its budget.
+ */
+internal fun surfaceDead(
+    pageLoaded: Boolean,
+    playbackVerified: Boolean,
+    requestsHeard: Int,
     msSinceLoad: Long,
-): EmbedSwitch? = when {
-    !onEmbed -> null
-    configError -> EmbedSwitch.CONFIG_ERROR
-    msSinceLoad >= YoutubeWebStages.EMBED_GIVE_UP_MS && !playerGrew -> EmbedSwitch.NO_PLAYER
-    else -> null
+    msSinceSurfaceStart: Long,
+): Boolean = when {
+    playbackVerified -> false
+    !pageLoaded -> msSinceSurfaceStart >= YoutubeWebStages.LOAD_BUDGET_MS
+    else -> requestsHeard == 0 && msSinceLoad >= YoutubeWebStages.DEAD_SURFACE_MS
 }
 
 /**
@@ -446,8 +474,13 @@ object YoutubeWebStages {
     /** Trying to start the video on our own before the screen asks for a tap. */
     const val TAP_AFTER_MS = 8_000L
 
-    /** The embed page gets this long to grow a player before the watch page is tried. */
-    const val EMBED_GIVE_UP_MS = 12_000L
+    /**
+     * A loaded surface with no verified playback and no request heard by
+     * this point — the tap threshold — is dead, not slow: the leg leaves
+     * it for the fallback (or fails, on the last surface) instead of
+     * waiting out the budget. See [surfaceDead].
+     */
+    const val DEAD_SURFACE_MS = TAP_AFTER_MS
 
     /** The wall round's wait, itself capped by whatever of the budget remains. */
     const val USER_TIMEOUT_MS = 120_000L
@@ -529,8 +562,9 @@ internal fun parseResourceUrls(json: String?): List<String> {
  * bare failure line.
  */
 internal class YtWebJournal {
-    var pageKind = "embed"
-    var watchFallback = false
+    /** The surfaces as they ran, in order: "watch", plus "embed" when the fallback ran. */
+    val route = ArrayList<String>()
+    var watchOutcome = ""
     var embedOutcome = ""
     var pageLoadedMs: Long? = null
     var playbackVerifiedMs: Long? = null
@@ -548,10 +582,17 @@ internal class YtWebJournal {
     var endStage = ""
     var elapsedMs = 0L
 
+    /** The route as one line: which surfaces ran, the embed named a fallback when it followed the watch page. */
+    fun routeLine(): String = when {
+        route.size > 1 -> "route: watch page → embed (fallback)"
+        route.firstOrNull() == YtSurface.EMBED.label -> "route: embed page"
+        else -> "route: watch page"
+    }
+
     fun summary(outcome: String): String = buildString {
-        append("page: $pageKind")
-        if (watchFallback) append(" (fell back to the watch page)")
-        append("; embed: ${embedOutcome.ifBlank { "not recorded" }}")
+        append(routeLine())
+        if (watchOutcome.isNotBlank()) append("; watch: $watchOutcome")
+        if (embedOutcome.isNotBlank()) append("; embed: $embedOutcome")
         append("; page loaded: ${pageLoadedMs?.let { "yes, at ${it / 1000}s" } ?: "never"}")
         append(
             "; playback: ${
@@ -598,13 +639,20 @@ private const val YT_DOCS_JS = """
     return ws;}
 """
 
-/** The player's own response object, as JSON: its API first, the page's initial response behind it. */
+/**
+ * The player's own LIVE response object, as JSON — the running player's
+ * API only. The page's initial response (`ytInitialPlayerResponse`) is
+ * deliberately NOT read: it is the snapshot the page was served with —
+ * signature-locked formats or none — and the playing player never
+ * refreshes it, so polling it was v41's stall. When no live player
+ * object answers, this returns null and the read records "never found";
+ * the capture route (both ears) carries the leg, and the stage machine
+ * moves on verified playback alone.
+ */
 internal const val YT_PLAYER_RESPONSE_JS = """
     (function(){${YT_DOCS_JS}
     var ds=docs();for(var i=0;i<ds.length;i++){try{var p=ds[i].getElementById('movie_player');
     if(p&&p.getPlayerResponse){return JSON.stringify(p.getPlayerResponse());}}catch(e){}}
-    var ws=wins();for(var j=0;j<ws.length;j++){try{if(ws[j].ytInitialPlayerResponse){
-    return JSON.stringify(ws[j].ytInitialPlayerResponse);}}catch(e){}}
     return null;})()
 """
 
@@ -662,13 +710,9 @@ internal const val YT_PAGE_PROBE_JS = """
  * same WebView (the app never sees a password), taps Continue, and the leg
  * tries once more.
  *
- * v42 reshaped the leg around what the phone reported on 2026-12-03: the
- * video playing in the window while the import never completed. The page
- * is now the embed player — the one page built to fit a frame, where the
- * watch page rendered wider than the dialog — with the watch page as a
- * one-time fallback if the embed grows no player. Playback is STARTED on
- * every poll and VERIFIED off the player's own state (v41 nudged once,
- * early, at the desktop player's hook, and never checked whether anything
+ * The machinery is v42's, kept whole: playback is STARTED on every poll
+ * and VERIFIED off the player's own state (v41 nudged once, early, at
+ * the desktop player's hook, and never checked whether anything
  * played). The leg listens with two ears: the request watcher, and the
  * page's own resource log — the mobile site's media fetches run through
  * its service worker, whose requests the watcher cannot see. The wait
@@ -677,18 +721,22 @@ internal const val YT_PAGE_PROBE_JS = """
  * the journal ([YtWebJournal]) records where the wait went, so a stall
  * is convictable from one readout screenshot.
  *
- * v43 reshaped the embed load around what the phone reported next: the
- * embed player itself refused with Error 153, YouTube's configuration
- * error — since 2025 the embed demands an embedding request carrying a
- * proper Referer, and a bare programmatic navigation arrives without
- * one. The embed now loads through a local HTML shell served from the
- * embed's own origin ([YOUTUBE_EMBED_BASE_URL]), so the iframe's request
- * carries that Referer and the player document stays same-origin for
- * the leg's scripts. And if the refusal still comes, it is detected
- * from the page's own text and answered within seconds: the leg
- * switches to the watch page — where playback is proven on Tyson's
- * phone — with the same machinery and the same budget, and the journal
- * records the embed's outcome as its own line.
+ * v45 inverts v42/v43's route. The embed led then and failed on the
+ * phone both ways it was loaded: bare, it refused with Error 153 (the
+ * configuration error — since 2025 the embed demands an embedding
+ * request carrying a proper Referer); shelled through a local page
+ * served from the embed's own origin ([YOUTUBE_EMBED_BASE_URL], v43),
+ * it rendered pure black — a player-shaped hole with nothing to tap,
+ * which still registered as a player present, so the fallback never
+ * visibly engaged. The leg now opens on the watch page, the one surface
+ * proven to render and play on Tyson's phone, and the shelled embed
+ * survives as ONE fallback attempt after the watch page reaches a
+ * terminal failure, inside the same budget ([YT_SURFACE_ORDER]). Two
+ * disciplines come with the inversion: the in-page read asks only the
+ * LIVE player object, never the page's dead initial snapshot; and a
+ * surface with no verified playback and no request heard by the tap
+ * threshold is judged dead and left ([surfaceDead]), so a black surface
+ * is never waited out again.
  */
 @SuppressLint("SetJavaScriptEnabled")
 class YoutubeWebAudioSession(
@@ -727,12 +775,22 @@ class YoutubeWebAudioSession(
     private var legStartedAt = 0L
     private val journal = YtWebJournal()
 
+    /** The surface on screen right now — the readout's leg line names its address. */
+    private var currentSurface = YtSurface.WATCH
+
     val webView: WebView = WebView(context).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         // The player must be able to start on its own: its requests are the leg's ears.
         settings.mediaPlaybackRequiresUserGesture = false
-        // The embed page is built to fit its frame; honour its viewport so it does.
+        // The fit treatment, for whichever surface is showing: honour the
+        // page's own viewport (the mobile watch page declares a
+        // device-width one) and fit the page's width to the view. v41 ran
+        // the watch page with neither setting and it rendered wider than
+        // the dialog, its controls half off-screen; v42 added both for
+        // the embed, and they now serve the watch page first. The UA is
+        // left the WebView's own — it is a mobile agent, so YouTube
+        // serves the mobile page, and it is this device's real one.
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         webViewClient = object : WebViewClient() {
@@ -821,8 +879,21 @@ class YoutubeWebAudioSession(
         var userRounds = 0
         var directTried = false
         var inPage: YtPlayerInfo? = null
-        var switchedToWatch = false
         var bufferRaised = false
+        // The route: the watch page first, the shelled embed as its one
+        // fallback (YT_SURFACE_ORDER). The per-surface facts above reset
+        // at a switch; the leg's budget, its captured pieces and its
+        // journal never do.
+        var surface = YT_SURFACE_ORDER.first()
+        var surfaceStartedAt = System.currentTimeMillis()
+        var surfaceStartPieces = 0
+
+        fun noteOutcome(s: YtSurface, text: String) {
+            when (s) {
+                YtSurface.WATCH -> journal.watchOutcome = text
+                YtSurface.EMBED -> journal.embedOutcome = text
+            }
+        }
 
         fun facts() = YoutubeWebStages.Facts(
             cancelled = cancelled.get(),
@@ -856,7 +927,30 @@ class YoutubeWebAudioSession(
             withTimeoutOrNull(YoutubeWebStages.LOAD_BUDGET_MS) { loadGate?.await() }
         }
 
-        loadShell()
+        /**
+         * The route's one switch: the watch page reached a terminal
+         * failure, so the shelled embed gets its attempt — a page change
+         * inside the same leg. The budget, the pieces and the journal
+         * carry over; only the per-page facts restart, so the embed's
+         * stages and its dead-surface clock run from its own load.
+         */
+        suspend fun switchToEmbed() {
+            surface = YtSurface.EMBED
+            currentSurface = surface
+            journal.route += surface.label
+            pageLoaded = false
+            pageLoadedAt = 0L
+            playbackVerified = false
+            bufferRaised = false
+            surfaceStartedAt = System.currentTimeMillis()
+            surfaceStartPieces = synchronized(pieces) { pieces.size }
+            phase = Phase.LOADING
+            loadShell()
+        }
+
+        currentSurface = surface
+        journal.route += surface.label
+        loadPage(youtubeWatchUrl(videoId))
         while (true) {
             if (cancelled.get()) {
                 phase = Phase.CANCELLED
@@ -904,38 +998,18 @@ class YoutubeWebAudioSession(
             val probeText = runJs(js, YT_PAGE_PROBE_JS, EVAL_TIMEOUT_MS)
                 ?.let { runCatching { JSONObject(it).optString("text") }.getOrNull() }
                 .orEmpty()
-            // Leaving the embed page, for either reason, is a page switch
-            // inside the same leg. A configuration error goes at once: the
-            // errored embed still presents a player object, so waiting for
-            // the no-player clock would sit in STARTING against a player
-            // that will never play — the v42 trap Tyson's screenshot
-            // convicted. A page that simply grows no player gets its
-            // give-up clock, as v42 ran it. The leg's budget never
-            // resets; only the per-page load facts do, so the watch page's
-            // stages start from its own load.
-            val switch = embedSwitch(
-                onEmbed = !switchedToWatch,
-                // A player already verified playing is not refused, whatever
-                // the page's text still carries: the refusal is terminal or
-                // it is nothing.
-                configError = youtubeEmbedConfigError(probeText) && !playbackVerified,
-                playerGrew = playerState != null && (playerState.hasVideo || playerState.hasApi),
-                msSinceLoad = if (pageLoadedAt > 0) System.currentTimeMillis() - pageLoadedAt else 0L,
-            )
-            if (switch != null) {
-                switchedToWatch = true
-                journal.pageKind = "watch"
-                journal.watchFallback = true
-                journal.embedOutcome = when (switch) {
-                    EmbedSwitch.CONFIG_ERROR ->
-                        "error 153 at ${(System.currentTimeMillis() - t0) / 1000}s → watch page"
-                    EmbedSwitch.NO_PLAYER ->
-                        "abandoned for no-player at ${YoutubeWebStages.EMBED_GIVE_UP_MS / 1000}s → watch page"
-                }
-                pageLoaded = false
-                pageLoadedAt = 0L
-                loadPage(youtubeWatchUrl(videoId))
-                continue
+            // The embed's configuration refusal, read off its own text,
+            // ends that surface on sight: the errored embed still
+            // presents a player object, so no other rule would move the
+            // leg off it promptly — v42's trap, Tyson's screenshot. The
+            // embed is the last surface now, so the refusal is the leg's
+            // failure, named as itself. (A player already verified
+            // playing is not refused, whatever the page's text still
+            // carries: the refusal is terminal or it is nothing.)
+            if (surface == YtSurface.EMBED && !playbackVerified && youtubeEmbedConfigError(probeText)) {
+                noteOutcome(surface, "error 153 at ${(System.currentTimeMillis() - t0) / 1000}s")
+                fail("the embed player refused with its configuration error (error 153)")
+                return null
             }
             // The in-page player response: the player's own facts, read
             // through the bridge and parsed by the ladder's own parser.
@@ -974,6 +1048,7 @@ class YoutubeWebAudioSession(
                         readout.audioLeg = "webview (in-page direct url)"
                         phase = Phase.DONE
                         stage = YtWebStage.DONE
+                        noteOutcome(surface, "served the audio")
                         recordLeg("the in-page answer offered a direct audio url (itag ${direct.itag}), downloaded whole")
                         return YtWebAudioFile(file, direct.mimeType)
                     }
@@ -1035,11 +1110,21 @@ class YoutubeWebAudioSession(
                         }
                         phase = Phase.DONE
                         stage = YtWebStage.DONE
+                        noteOutcome(surface, "served the audio")
                         recordLeg(
                             "heard ${snapshot.size} player requests, ${audioPieces.size} of them audio (itag $itag); " +
                                 "assembled ${file.length()} bytes ${if (plan is YtAssemblyPlan.Ranged) "by byte ranges" else "from segments"}",
                         )
                         return YtWebAudioFile(file, mime)
+                    }
+                    // Heard but unassemblable is a terminal failure for
+                    // this surface: on the watch page the embed gets its
+                    // one attempt with the budget that remains; on the
+                    // embed it is the leg's end.
+                    if (surface == YtSurface.WATCH) {
+                        noteOutcome(surface, "the audio was heard but could not be assembled whole")
+                        switchToEmbed()
+                        continue
                     }
                     fail("the player's audio stream was heard but could not be assembled whole")
                     return null
@@ -1067,8 +1152,42 @@ class YoutubeWebAudioSession(
                     }
                     phase = Phase.LOADING
                     userRounds++
+                    // The page the user cleared is a fresh start for this
+                    // surface's clocks: the dead-surface rule below must
+                    // not judge the wait the user spent on YouTube's own
+                    // check as the surface's silence.
+                    surfaceStartedAt = System.currentTimeMillis()
+                    if (pageLoaded) pageLoadedAt = surfaceStartedAt
                     continue
                 }
+            }
+            // A dead surface is left, not waited out: loaded (or not) and
+            // by the tap threshold neither playing nor heard from at all.
+            // On the watch page that buys the embed its one attempt; on
+            // the embed it is the leg's end, the stall named from the
+            // journal's own facts.
+            if (surfaceDead(
+                    pageLoaded = pageLoaded,
+                    playbackVerified = playbackVerified,
+                    requestsHeard = synchronized(pieces) { pieces.size } - surfaceStartPieces,
+                    msSinceLoad = if (pageLoadedAt > 0) System.currentTimeMillis() - pageLoadedAt else 0L,
+                    msSinceSurfaceStart = System.currentTimeMillis() - surfaceStartedAt,
+                )
+            ) {
+                noteOutcome(
+                    surface,
+                    if (pageLoaded) {
+                        "dead surface — loaded, but no playback and no requests heard"
+                    } else {
+                        "dead surface — the page never answered"
+                    },
+                )
+                if (surface == YtSurface.WATCH) {
+                    switchToEmbed()
+                    continue
+                }
+                fail(stallDetail(pageLoaded, playbackVerified))
+                return null
             }
             refreshStage()
             delay(POLL_MS)
@@ -1123,18 +1242,13 @@ class YoutubeWebAudioSession(
         journal.totalPieces = snapshot.size
         journal.interceptorPieces = snapshot.size - resourcePieces
         journal.resourcePieces = resourcePieces
-        // A leg that never left the embed page: its outcome is whether it loaded.
-        if (journal.embedOutcome.isBlank() && journal.pageKind == "embed") {
-            journal.embedOutcome = if (journal.pageLoadedMs != null) "loaded OK" else "never loaded"
-        }
         if (journal.endStage.isBlank()) journal.endStage = stage.name
         if (legStartedAt > 0) journal.elapsedMs = System.currentTimeMillis() - legStartedAt
         readout.legs += YoutubeLeg(
             label = "webview page",
-            url = if (journal.pageKind == "embed") {
-                "youtube.com/embed/$videoId"
-            } else {
-                "youtube.com/watch?v=$videoId"
+            url = when (currentSurface) {
+                YtSurface.WATCH -> "youtube.com/watch?v=$videoId"
+                YtSurface.EMBED -> "youtube.com/embed/$videoId"
             },
             http = null,
             bytes = 0,

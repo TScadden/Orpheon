@@ -1,5 +1,6 @@
 package com.music.spotui.data.api
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -347,6 +348,7 @@ class YoutubeWebAudioTest {
 
     @Test fun theJournalRecordsWhereTheWaitWent() {
         val j = YtWebJournal()
+        j.route += "embed"
         j.pageLoadedMs = 3_000
         j.playbackVerifiedMs = 9_000
         j.playHooks += "api"
@@ -361,7 +363,7 @@ class YoutubeWebAudioTest {
         j.endStage = "WAITING_FOR_AUDIO"
         j.elapsedMs = 240_000
         val s = j.summary("no audio: the video's own player offered no whole audio track")
-        assertTrue(s.contains("page: embed"))
+        assertTrue(s.contains("route: embed page"))
         assertTrue(s.contains("page loaded: yes, at 3s"))
         assertTrue(s.contains("playback: verified at 9s (start hooks tried: api)"))
         assertTrue(s.contains("in-page response: found — playability OK, formats: signature-locked only"))
@@ -372,22 +374,23 @@ class YoutubeWebAudioTest {
 
     @Test fun theJournalNamesTheStallThatNeverStarted() {
         val j = YtWebJournal()
-        j.pageKind = "watch"
-        j.watchFallback = true
+        j.route += "watch"
+        j.route += "embed"
+        j.watchOutcome = "dead surface — loaded, but no playback and no requests heard"
         j.pageLoadedMs = 2_000
         j.tapPromptShown = true
         j.endStage = "TAP_TO_PLAY"
         j.elapsedMs = 240_000
         val s = j.summary("no audio: the video never started playing in its player")
-        assertTrue(s.contains("page: watch"))
-        assertTrue(s.contains("fell back to the watch page"))
+        assertTrue(s.contains("route: watch page → embed (fallback)"))
+        assertTrue(s.contains("watch: dead surface"))
         assertTrue(s.contains("playback: never verified"))
         assertTrue(s.contains("the tap instruction was shown"))
         assertTrue(s.contains("in-page response: never found"))
         assertTrue(s.contains("requests observed: 0 media"))
     }
 
-    // ---- The v43 embed shell and its refusal ----
+    // ---- The v43 embed shell and its refusal (the shell survives in v45 as the fallback) ----
 
     @Test fun theEmbedLoadsThroughAShellOnTheEmbedsOwnOrigin() {
         // The base the shell is served from is the embed's own https
@@ -403,12 +406,19 @@ class YoutubeWebAudioTest {
     }
 
     @Test fun theScriptsLookInsideTheShellsIframe() {
-        // The player lives in the shell's iframe now; every hook must descend.
+        // On the embed surface the player lives in the shell's iframe; every hook must descend.
         assertTrue(YT_STATE_JS.contains("contentDocument"))
         assertTrue(YT_START_JS.contains("contentDocument"))
-        assertTrue(YT_PLAYER_RESPONSE_JS.contains("contentWindow"))
+        assertTrue(YT_PLAYER_RESPONSE_JS.contains("contentDocument"))
         assertTrue(YT_RESOURCE_URLS_JS.contains("contentWindow"))
         assertTrue(YT_PAGE_PROBE_JS.contains("contentDocument"))
+    }
+
+    @Test fun theInPageReadAsksOnlyTheLivePlayer() {
+        assertTrue(YT_PLAYER_RESPONSE_JS.contains("getPlayerResponse"))
+        // The page's initial response is a dead snapshot the playing
+        // player never refreshes (v41's stall): it is never consulted.
+        assertFalse(YT_PLAYER_RESPONSE_JS.contains("ytInitialPlayerResponse"))
     }
 
     @Test fun theConfigurationErrorIsReadOffThePagesOwnText() {
@@ -422,64 +432,133 @@ class YoutubeWebAudioTest {
         assertFalse(youtubeEmbedConfigError(""))
     }
 
-    @Test fun aConfigurationErrorAbandonsTheEmbedAtOnce() {
-        // No waiting out the give-up clock: the error switches on sight,
-        // even with a player object present (the errored embed presents
-        // one — v42's trap) and the load just finished.
-        assertEquals(
-            EmbedSwitch.CONFIG_ERROR,
-            embedSwitch(onEmbed = true, configError = true, playerGrew = true, msSinceLoad = 500),
-        )
-        assertEquals(
-            EmbedSwitch.CONFIG_ERROR,
-            embedSwitch(onEmbed = true, configError = true, playerGrew = false, msSinceLoad = 0),
-        )
+    // ---- The v45 route and the dead-surface rule ----
+
+    @Test fun theRouteRunsTheWatchPageFirstAndTheEmbedOnceBehindIt() {
+        // The watch page leads — the one surface proven to render and
+        // play on the phone — and the embed follows exactly once, as
+        // the fallback. It never leads again (v42: Error 153; v43: black).
+        assertEquals(YtSurface.WATCH, YT_SURFACE_ORDER.first())
+        assertEquals(1, YT_SURFACE_ORDER.count { it == YtSurface.EMBED })
+        assertTrue(YT_SURFACE_ORDER.indexOf(YtSurface.EMBED) > YT_SURFACE_ORDER.indexOf(YtSurface.WATCH))
+        assertEquals(2, YT_SURFACE_ORDER.size)
     }
 
-    @Test fun aHealthyEmbedStaysAndAPlayerlessOneGetsItsClock() {
-        // A growing embed: no switch, however long it runs.
-        assertNull(
-            embedSwitch(
-                onEmbed = true, configError = false, playerGrew = true,
-                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS * 3,
+    @Test fun aLoadedSurfaceWithNoPlaybackAndNoRequestsIsDeadAtTheTapThreshold() {
+        // Just inside the threshold: still starting, not yet judged.
+        assertFalse(
+            surfaceDead(
+                pageLoaded = true, playbackVerified = false, requestsHeard = 0,
+                msSinceLoad = YoutubeWebStages.DEAD_SURFACE_MS - 1, msSinceSurfaceStart = 60_000,
             ),
         )
-        // No player yet, inside the grace: still waiting.
-        assertNull(
-            embedSwitch(
-                onEmbed = true, configError = false, playerGrew = false,
-                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS - 1,
-            ),
-        )
-        // No player at the give-up: the watch page's chance, as v42 ran it.
-        assertEquals(
-            EmbedSwitch.NO_PLAYER,
-            embedSwitch(
-                onEmbed = true, configError = false, playerGrew = false,
-                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS,
-            ),
-        )
-        // Already on the watch page: never a switch, whatever the text says.
-        assertNull(
-            embedSwitch(
-                onEmbed = false, configError = true, playerGrew = false,
-                msSinceLoad = YoutubeWebStages.EMBED_GIVE_UP_MS * 2,
+        // At it, silent: dead. This is v43's black embed — a player
+        // object was present, so the old no-player rule never fired and
+        // the leg waited out its budget against a surface that was
+        // never going to play.
+        assertTrue(
+            surfaceDead(
+                pageLoaded = true, playbackVerified = false, requestsHeard = 0,
+                msSinceLoad = YoutubeWebStages.DEAD_SURFACE_MS, msSinceSurfaceStart = 60_000,
             ),
         )
     }
 
-    @Test fun theJournalGivesTheEmbedItsOwnLine() {
+    @Test fun aSurfaceThatPlaysOrIsHeardFromIsNotDead() {
+        // Playing: alive however long it runs.
+        assertFalse(
+            surfaceDead(
+                pageLoaded = true, playbackVerified = true, requestsHeard = 0,
+                msSinceLoad = 600_000, msSinceSurfaceStart = 600_000,
+            ),
+        )
+        // Not playing yet, but heard from: slow, not dead — it keeps its budget.
+        assertFalse(
+            surfaceDead(
+                pageLoaded = true, playbackVerified = false, requestsHeard = 1,
+                msSinceLoad = 600_000, msSinceSurfaceStart = 600_000,
+            ),
+        )
+    }
+
+    @Test fun aSurfaceThatNeverAnswersIsDeadAfterTheLoadBudget() {
+        assertFalse(
+            surfaceDead(
+                pageLoaded = false, playbackVerified = false, requestsHeard = 0,
+                msSinceLoad = 0, msSinceSurfaceStart = YoutubeWebStages.LOAD_BUDGET_MS - 1,
+            ),
+        )
+        assertTrue(
+            surfaceDead(
+                pageLoaded = false, playbackVerified = false, requestsHeard = 0,
+                msSinceLoad = 0, msSinceSurfaceStart = YoutubeWebStages.LOAD_BUDGET_MS,
+            ),
+        )
+    }
+
+    @Test fun theJournalNamesTheRouteAndEachSurfacesOutcome() {
         val j = YtWebJournal()
-        j.pageKind = "watch"
-        j.watchFallback = true
-        j.embedOutcome = "error 153 at 4s → watch page"
-        j.endStage = "WAITING_FOR_AUDIO"
+        j.route += "watch"
+        j.route += "embed"
+        j.watchOutcome = "the audio was heard but could not be assembled whole"
+        j.embedOutcome = "error 153 at 4s"
+        j.endStage = "FAILED"
         j.elapsedMs = 60_000
-        val s = j.summary("no audio: the video played, but no audio stream could be heard from it")
-        assertTrue(s.contains("embed: error 153 at 4s → watch page"))
-        // And a leg the embed served end to end says so.
+        val s = j.summary("no audio: the embed player refused with its configuration error (error 153)")
+        assertTrue(s.contains("route: watch page → embed (fallback)"))
+        assertTrue(s.contains("watch: the audio was heard but could not be assembled whole"))
+        assertTrue(s.contains("embed: error 153 at 4s"))
+        // And a leg the watch page served alone says so, no fallback in the route.
         val k = YtWebJournal()
-        k.embedOutcome = "loaded OK"
-        assertTrue(k.summary("done").contains("embed: loaded OK"))
+        k.route += "watch"
+        k.watchOutcome = "served the audio"
+        val ks = k.summary("done")
+        assertTrue(ks.contains("route: watch page"))
+        assertFalse(ks.contains("embed"))
+    }
+
+    // ---- The v45 watch-page shape: the capture ear carries the leg ----
+
+    @Test fun onTheWatchPageTheResourceEarAloneAssemblesTheAudio() {
+        // The watch page's shape, from the phone's evidence: its initial
+        // response offers only signature-locked audio — the reason the
+        // snapshot is not a path — and no live player object need answer
+        // for the leg to proceed.
+        val snapshot = YoutubeInnertube.parsePlayer(
+            JSONObject(
+                """{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"cry","lengthSeconds":"253"},""" +
+                    """"streamingData":{"adaptiveFormats":[{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"",""" +
+                    """"bitrate":128000,"signatureCipher":"s=ABC&sp=sig&url=https://example.invalid/x"}]}}""",
+            ),
+        )
+        assertNull(snapshot.audio)
+        assertTrue(snapshot.cipherOnly)
+        // The in-page read recording "never found" does not stall the
+        // stage machine: verified playback alone moves it to listening.
+        assertEquals(
+            YtWebStage.WAITING_FOR_AUDIO,
+            YoutubeWebStages.stage(facts(pageLoaded = true, playbackVerified = true, msSinceLoad = 30_000)),
+        )
+        // Once the video plays, the page's resource log fills with the
+        // player's own audio ranges — the service worker's fetches
+        // included — and the leg's own chain (log → pieces → track →
+        // plan → assembly) builds the whole track from that ear alone.
+        val whole = ByteArray(4000) { (it % 251).toByte() }
+        val logJson = """["https://rr1---sn.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4000&range=0-1999",""" +
+            """"https://i.ytimg.com/vi/x/hq.jpg",""" +
+            """"https://rr1---sn.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4000&range=2000-3999"]"""
+        val heard = parseResourceUrls(logJson).mapNotNull { YoutubeWebCapture.parsePiece(it) }
+        val track = YoutubeWebCapture.selectAudio(heard)
+        assertEquals(2, track.size)
+        val plan = YoutubeWebCapture.plan(track, null)!!
+        val dest = Files.createTempFile("ytweb", ".bin").toFile()
+        val fetch: (String) -> ByteArray? = { url ->
+            val p = YoutubeWebCapture.parsePiece(url)
+            val s = p?.rangeStart
+            val e = p?.rangeEnd
+            if (s != null && e != null) whole.sliceArray(s.toInt()..e.toInt()) else null
+        }
+        assertTrue(YoutubeWebCapture.assemble(plan, fetch, dest))
+        assertTrue(whole.contentEquals(dest.readBytes()))
     }
 }
