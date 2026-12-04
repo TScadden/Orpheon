@@ -2,7 +2,12 @@ package com.music.spotui.data.api
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,6 +23,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -139,6 +147,92 @@ class YoutubeConverterTest {
             }
         }
         return server
+    }
+
+    /**
+     * THE v47 REPRODUCTION. On Tyson's phone (2026-12-04), tapping "Save it
+     * as one song anyway" crashed the app outright, and the converter never
+     * saw a single request. The import session runs on the dialog's
+     * main-thread scope, and [YoutubeConverter.fetch] ran its blocking
+     * OkHttp calls on whatever thread called it: on a real device the first
+     * socket touch on the main thread throws NetworkOnMainThreadException —
+     * a RuntimeException, not an IOException, so fetch's catches never saw
+     * it; it tore through the hunt and the session coroutine and killed the
+     * process before a single byte reached the converter (whose log
+     * therefore showed zero requests — the crash's signature, not proof the
+     * converter was never configured). The v46 flow tests could not see it:
+     * Robolectric enforces no such policy, and they ran the hunt off the
+     * main thread, where the same calls are legal.
+     *
+     * So this test pins the invariant the crash violated: fetch must never
+     * run its network work on its calling thread. The fake converter holds
+     * its /convert answer until released; fetch is called from a
+     * single-thread dispatcher (the calling thread, standing in for the
+     * main thread); a sentinel task queued on that same thread must run
+     * while the fetch is still waiting — impossible when the thread itself
+     * is parked inside execute().
+     */
+    @Test
+    fun theFetchNeverRunsItsNetworkWorkOnTheCallingThread() = runBlocking {
+        val audio = fakeM4a("threading")
+        val server = FakeServer()
+        val releaseConvert = CountDownLatch(1)
+        server.handler = { req ->
+            when {
+                req.method == "POST" && req.path == "/convert" -> {
+                    releaseConvert.await(20, TimeUnit.SECONDS)
+                    FakeServer.Reply(200, "application/json", """{"job":"job-t"}""")
+                }
+                req.method == "GET" && req.path == "/status/job-t" ->
+                    FakeServer.Reply(200, "application/json", """{"state":"done","detail":""}""")
+                req.method == "GET" && req.path == "/file/job-t" ->
+                    FakeServer.Reply(200, "audio/mp4", audio)
+                else -> FakeServer.Reply(404, "text/plain", "not found")
+            }
+        }
+        val callingThread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val scope = CoroutineScope(callingThread + Job())
+            val dest = tempDest()
+            val fetch = scope.async {
+                YoutubeConverter.fetch(
+                    YoutubeConverterConfig(server.base, "secret"),
+                    "https://youtu.be/vid", dest, AtomicBoolean(false), YoutubeReadout("vid"),
+                    budgetMs = 60_000, pollMs = 25,
+                )
+            }
+            // The fetch is in flight: the converter holds the ask and has
+            // not answered yet.
+            val deadline = System.currentTimeMillis() + 10_000
+            while (server.requests.none { it.method == "POST" && it.path == "/convert" } &&
+                System.currentTimeMillis() < deadline
+            ) Thread.sleep(25)
+            assertTrue("the converter was never asked", server.requests.any { it.path == "/convert" })
+            // A task queued on the calling thread must still run while the
+            // fetch waits: a thread parked inside execute() runs nothing,
+            // and on a phone that thread is the main thread — the crash.
+            val sentinel = scope.async { true }
+            val sentinelRan = try {
+                withTimeout(3_000) { sentinel.await() }
+            } catch (e: TimeoutCancellationException) {
+                false
+            }
+            releaseConvert.countDown()
+            val result = fetch.await()
+            assertTrue(
+                "the fetch ran its network work on the calling thread — on a phone that " +
+                    "thread is the main thread, and its first socket call is the crash",
+                sentinelRan,
+            )
+            val ok = result as? YoutubeConverter.Result.Ok
+                ?: throw AssertionError("expected the fetch to succeed once released, was $result")
+            assertTrue(dest.readBytes().contentEquals(audio))
+            assertEquals("audio/mp4", ok.mimeType)
+        } finally {
+            releaseConvert.countDown()
+            server.close()
+            callingThread.close()
+        }
     }
 
     @Test
@@ -461,6 +555,51 @@ class YoutubeConverterFlowTest {
             server.close()
             com.music.spotui.data.preferences.YoutubeConverterPref.setBase(context, "")
             com.music.spotui.data.preferences.YoutubeConverterPref.setKey(context, "")
+        }
+    }
+
+    @Test
+    fun anUnresolvedPasteWithNoConverterSurvivesTheOverrideTap() {
+        val context = RuntimeEnvironment.getApplication()
+        val audio = ByteArray(4096) { (it % 251).toByte() }
+        val server = YoutubeConverterTestFixtures.server(audio)
+        try {
+            // No converter configured — both fields blank. This is the
+            // combination the v46 suite never drove at session level: its
+            // override test always had a converter set up.
+            com.music.spotui.data.preferences.YoutubeConverterPref.setBase(context, "")
+            com.music.spotui.data.preferences.YoutubeConverterPref.setKey(context, "")
+            val session = YoutubeImportSession(context, "vid", "https://youtu.be/vid")
+            session.infoReader = { _, _ ->
+                YtPlayerInfo(
+                    title = "American Wedding (lyrics video)", channel = "LYRICA DRIFT",
+                    durationMs = 300_000, description = "",
+                    audio = YtAudioFormat(
+                        140, "audio/mp4", 128_000, audio.size.toLong(), server.base + "/ladder",
+                    ),
+                    playability = "OK", cipherOnly = false, hasVideoDetails = true,
+                )
+            }
+            session.chaptersReader = { _, _ -> emptyList() }
+            val scope = CoroutineScope(Dispatchers.Default)
+            session.start(scope)
+            // No tracklist, no category stated, no "Artist - Title" shape:
+            // neither — the import waits on the user's word.
+            val waiting = awaitState(session) { it is YoutubeImportState.AwaitingOneSongChoice }
+            assertTrue("expected the one-song question, was $waiting", waiting is YoutubeImportState.AwaitingOneSongChoice)
+            // The override tap: the hunt runs built-in (the ladder's offer,
+            // really downloaded), and the import runs its course — under
+            // Robolectric the cut cannot run, so it ends at NothingCut,
+            // past the hunt, with the mode the tap decided in the readout.
+            session.saveAsOneSongAnyway()
+            val end = awaitState(session) { it is YoutubeImportState.Failed }
+            assertTrue("expected the import to run its course, was $end", end is YoutubeImportState.Failed)
+            assertTrue(server.requests.any { it.method == "GET" && it.path == "/ladder" })
+            assertEquals("whole video as one song", session.readout.mode)
+            assertEquals("override", session.readout.modeSignal)
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        } finally {
+            server.close()
         }
     }
 
