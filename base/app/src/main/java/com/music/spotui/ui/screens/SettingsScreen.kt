@@ -470,6 +470,11 @@ fun SettingsScreen(navController: NavController) {
                 Text(stringResource(R.string.extensions_title), color = AppText, fontSize = 16.sp)
                 Text(stringResource(R.string.extensions_row_detail), color = AppMuted, fontSize = 12.sp)
             }
+            // The user's own converter service for YouTube imports (v46): asked first when set.
+            Section(R.string.settings_converter_title)
+            Text(stringResource(R.string.settings_converter_detail), color = AppMuted, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+            ConverterFields()
             }
             if (tab == 5) {
             Section(R.string.settings_section_app)
@@ -558,6 +563,35 @@ private fun SourcesBlock(action: app.myspoti.extensions.Action, navController: N
     Text(stringResource(if (audio) R.string.sources_audio_footer else R.string.sources_download_footer), color = AppMuted, fontSize = 12.sp,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
     if (audio) Divider()
+}
+
+/**
+ * The YouTube converter's two fields (v46): the service's address and its key,
+ * saved as they are typed. Both blank turns the converter off; the import
+ * reads the stored values when it runs (see YoutubeConverterPref).
+ */
+@Composable
+private fun ConverterFields() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var address by remember { mutableStateOf(com.music.spotui.data.preferences.YoutubeConverterPref.base(ctx)) }
+    var key by remember { mutableStateOf(com.music.spotui.data.preferences.YoutubeConverterPref.key(ctx)) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
+        androidx.compose.material3.OutlinedTextField(
+            value = address,
+            onValueChange = { address = it; com.music.spotui.data.preferences.YoutubeConverterPref.setBase(ctx, it) },
+            label = { Text(stringResource(R.string.settings_converter_address)) },
+            singleLine = true,
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        androidx.compose.material3.OutlinedTextField(
+            value = key,
+            onValueChange = { key = it; com.music.spotui.data.preferences.YoutubeConverterPref.setKey(ctx, it) },
+            label = { Text(stringResource(R.string.settings_converter_key)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        )
+    }
 }
 
 @Composable

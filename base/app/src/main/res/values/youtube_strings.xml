@@ -27,4 +27,18 @@
     <string name="youtube_import_download_failed">The download stopped partway. Try again — it picks up where it left off.</string>
     <string name="youtube_import_nothing_cut">The audio downloaded, but none of the songs could be cut from it.</string>
     <string name="youtube_import_cancelled">Cancelled — nothing was kept.</string>
+    <!-- The user's own converter service (v46): asked first when configured, the built-in hunt as its fallback. -->
+    <string name="youtube_import_converter_asking">Asking your converter…</string>
+    <string name="youtube_import_converter_fetching">Your converter is fetching the audio…</string>
+    <string name="youtube_import_converter_downloading">Downloading the audio from your converter… %1$d%%</string>
+    <string name="youtube_import_converter_downloading_unknown">Downloading the audio from your converter…</string>
+    <string name="youtube_import_converter_fallback">Your converter couldn\'t fetch that one, trying the built-in way…</string>
+    <string name="youtube_import_not_playlist_or_song">This doesn\'t look like a playlist video or a single song, so nothing has been fetched yet.</string>
+    <string name="youtube_import_save_one_song_anyway">Save it as one song anyway</string>
+    <string name="settings_converter_title">YouTube converter</string>
+    <string name="settings_converter_detail">Your own converter service fetches a YouTube video\'s audio for the import, on a machine you control. Leave both fields blank to turn it off and use the built-in way.</string>
+    <string name="settings_converter_address">Converter address</string>
+    <string name="settings_converter_key">Converter key</string>
+    <string name="settings_converter_not_set">Not set</string>
+    <string name="settings_converter_set">Set</string>
 </resources>

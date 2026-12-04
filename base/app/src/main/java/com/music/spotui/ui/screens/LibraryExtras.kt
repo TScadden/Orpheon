@@ -239,7 +239,7 @@ fun ImportPlaylistDialog(navController: NavController, onDismiss: () -> Unit) {
             }
             is PlaylistLink.YouTube -> {
                 busy = true; error = null
-                youtube = com.music.spotui.data.api.YoutubeImportSession(context, parsed.videoId)
+                youtube = com.music.spotui.data.api.YoutubeImportSession(context, parsed.videoId, link.trim())
             }
             PlaylistLink.Unknown -> error = context.getString(R.string.import_bad_link)
         }
@@ -518,6 +518,8 @@ private fun YoutubeImportDialog(
     val state by session.state.collectAsState()
     /** The WebView audio leg, while it runs: its page is shown below the status line. */
     val web by session.webAudio.collectAsState()
+    /** The converter was asked and failed: the built-in hunt is carrying the import, and the dialog says so. */
+    val converterFellBack by session.converterFellBack.collectAsState()
     androidx.compose.runtime.DisposableEffect(web) {
         val w = web
         onDispose { w?.destroy() }
@@ -535,7 +537,45 @@ private fun YoutubeImportDialog(
                 when (val s = state) {
                     com.music.spotui.data.api.YoutubeImportState.Reading ->
                         Text(stringResource(R.string.youtube_import_reading), color = AppMuted, fontSize = 14.sp)
+                    com.music.spotui.data.api.YoutubeImportState.AwaitingOneSongChoice -> {
+                        // Neither a playlist video nor plainly one song, and
+                        // nothing fetched: the one-song save is the user's
+                        // deliberate tap, here — or the dialog closes with
+                        // the video unfetched.
+                        Text(
+                            stringResource(R.string.youtube_import_not_playlist_or_song),
+                            color = AppText, fontSize = 14.sp,
+                        )
+                        TextButton(
+                            onClick = { session.saveAsOneSongAnyway() },
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text(stringResource(R.string.youtube_import_save_one_song_anyway), color = Green, fontSize = 13.sp) }
+                    }
+                    com.music.spotui.data.api.YoutubeImportState.ConverterAsking ->
+                        Text(stringResource(R.string.youtube_import_converter_asking), color = AppMuted, fontSize = 14.sp)
+                    is com.music.spotui.data.api.YoutubeImportState.ConverterFetching ->
+                        // The converter's own plain-words detail when it sends
+                        // one; otherwise the step's name.
+                        Text(
+                            s.detail.ifBlank { stringResource(R.string.youtube_import_converter_fetching) },
+                            color = AppMuted, fontSize = 14.sp,
+                        )
+                    is com.music.spotui.data.api.YoutubeImportState.ConverterDownloading -> {
+                        if (s.totalBytes > 0) {
+                            val pct = (s.doneBytes * 100 / s.totalBytes).toInt()
+                            Text(stringResource(R.string.youtube_import_converter_downloading, pct), color = AppMuted, fontSize = 14.sp)
+                        } else {
+                            Text(stringResource(R.string.youtube_import_converter_downloading_unknown), color = AppMuted, fontSize = 14.sp)
+                        }
+                    }
                     com.music.spotui.data.api.YoutubeImportState.FetchingWebAudio -> {
+                        if (converterFellBack) {
+                            Text(
+                                stringResource(R.string.youtube_import_converter_fallback),
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        }
                         // No ladder rung offered audio: the video's own player
                         // is being asked in the page below — the user watches
                         // the same player the leg listens to, and clears any
@@ -578,6 +618,13 @@ private fun YoutubeImportDialog(
                         }
                     }
                     is com.music.spotui.data.api.YoutubeImportState.Downloading -> {
+                        if (converterFellBack) {
+                            Text(
+                                stringResource(R.string.youtube_import_converter_fallback),
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        }
                         if (s.totalBytes > 0) {
                             val pct = (s.doneBytes * 100 / s.totalBytes).toInt()
                             Text(stringResource(R.string.youtube_import_downloading, pct), color = AppMuted, fontSize = 14.sp)
@@ -632,9 +679,13 @@ private fun YoutubeImportDialog(
                         ) { Text(stringResource(R.string.import_read_details), color = Green, fontSize = 13.sp) }
                     }
                 }
-                if (done == null && failed == null) {
+                if (done == null && failed == null &&
+                    state != com.music.spotui.data.api.YoutubeImportState.AwaitingOneSongChoice
+                ) {
                     val progress: Float? = when (val s = state) {
                         is com.music.spotui.data.api.YoutubeImportState.Downloading ->
+                            if (s.totalBytes > 0) (s.doneBytes.toFloat() / s.totalBytes).coerceIn(0f, 1f) else null
+                        is com.music.spotui.data.api.YoutubeImportState.ConverterDownloading ->
                             if (s.totalBytes > 0) (s.doneBytes.toFloat() / s.totalBytes).coerceIn(0f, 1f) else null
                         com.music.spotui.data.api.YoutubeImportState.FetchingWebAudio ->
                             web?.let { w ->
