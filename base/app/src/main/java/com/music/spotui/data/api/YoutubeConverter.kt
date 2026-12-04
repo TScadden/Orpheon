@@ -1,6 +1,8 @@
 package com.music.spotui.data.api
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -94,6 +96,14 @@ object YoutubeConverter {
      * are parameters so tests can shrink them; production takes the defaults.
      * The job's state history lands in [readout] on every exit, and a success
      * names the readout's audio leg "converter".
+     *
+     * The work is blocking OkHttp, so it runs on the IO dispatcher — never
+     * on the caller's thread. The import session calls from the dialog's
+     * main-thread scope; before v47 this function executed its calls on
+     * that thread, and the first socket touch threw
+     * NetworkOnMainThreadException — a RuntimeException the IOException
+     * catches below never saw — crashing the app the moment a configured
+     * converter was actually asked (the override tap included).
      */
     suspend fun fetch(
         config: YoutubeConverterConfig,
@@ -104,6 +114,20 @@ object YoutubeConverter {
         budgetMs: Long = CONVERTER_BUDGET_MS,
         pollMs: Long = POLL_MS,
         onPhase: (Phase) -> Unit = {},
+    ): Result = withContext(Dispatchers.IO) {
+        fetchBlocking(config, pageUrl, dest, cancelled, readout, budgetMs, pollMs, onPhase)
+    }
+
+    /** [fetch]'s body; every call in here blocks, so it lives on IO. */
+    private suspend fun fetchBlocking(
+        config: YoutubeConverterConfig,
+        pageUrl: String,
+        dest: File,
+        cancelled: AtomicBoolean,
+        readout: YoutubeReadout?,
+        budgetMs: Long,
+        pollMs: Long,
+        onPhase: (Phase) -> Unit,
     ): Result {
         val started = System.currentTimeMillis()
         val states = ArrayList<String>()

@@ -93,7 +93,7 @@ class YoutubeReadout(val videoId: String) {
         appendLine("chapters parsed: $chaptersParsed ($chapterSegments songs after cleaning)")
         appendLine("description songs: $descriptionSegments")
         appendLine("merged tracklist: $mergedSegments songs")
-        if (category.isNotBlank()) appendLine("category: $category")
+        appendLine("category: ${category.ifBlank { "unstated" }}")
         if (mode.isNotBlank()) appendLine("mode: $mode (decided by: $modeSignal)")
         appendLine("audio leg: ${audioLeg.ifBlank { "none" }}")
         if (converterHistory.isNotBlank()) appendLine("converter: $converterHistory")
@@ -135,24 +135,52 @@ enum class YoutubeImportMode { PLAYLIST, ONE_SONG, UNRESOLVED }
 
 /**
  * Telling the two uses of a pasted video apart, from the read's own facts,
- * in this order (v46):
+ * in this order (v46; rule 3 added v47):
  *  1. PLAYLIST — a tracklist tiles the video (the merge rule's output names
  *     at least two songs): the split flow, exactly as it has always run.
- *  2. ONE_SONG — no tracklist, but the video's category is Music and its
- *     length is a song's (at most [ONE_SONG_MAX_MS]): the whole video is one
- *     song, saved whole with no further asking.
- *  3. UNRESOLVED — neither: a long video, a non-music category, or facts too
- *     thin to tell. The import asks the user, and fetches nothing meanwhile.
+ *  2. ONE_SONG by "music+length" — no tracklist, but the video's category
+ *     is Music and its length is a song's (at most [ONE_SONG_MAX_MS]): the
+ *     whole video is one song, saved whole with no further asking.
+ *  3. ONE_SONG by "title+length" — no tracklist, NO rung stated a category
+ *     at all (lyrics-channel uploads often come back with none), but
+ *     the title itself is shaped "Artist - Title" and the length is a
+ *     song's. A category that WAS stated and is not Music is a fact, not a
+ *     gap, and never takes this rule; neither does a dash-less title.
+ *  4. UNRESOLVED — neither: a long video, a stated non-music category, or
+ *     facts too thin to tell. The import asks the user, and fetches
+ *     nothing meanwhile.
  */
 object YoutubeMode {
     /** The longest a video can run and still read as one song: 15 minutes. */
     const val ONE_SONG_MAX_MS = 900_000L
 
-    fun resolve(segments: List<YtSegment>, category: String?, durationMs: Long): YoutubeImportMode = when {
-        segments.size >= 2 -> YoutubeImportMode.PLAYLIST
+    /** A resolved mode and the signal that decided it, for the readout. */
+    data class Decision(val mode: YoutubeImportMode, val signal: String)
+
+    fun resolve(
+        segments: List<YtSegment>,
+        category: String?,
+        durationMs: Long,
+        title: String,
+    ): Decision = when {
+        segments.size >= 2 -> Decision(YoutubeImportMode.PLAYLIST, "tracklist")
         category?.trim().equals("Music", ignoreCase = true) && durationMs in 1..ONE_SONG_MAX_MS ->
-            YoutubeImportMode.ONE_SONG
-        else -> YoutubeImportMode.UNRESOLVED
+            Decision(YoutubeImportMode.ONE_SONG, "music+length")
+        category.isNullOrBlank() && hasArtistTitleShape(title) && durationMs in 1..ONE_SONG_MAX_MS ->
+            Decision(YoutubeImportMode.ONE_SONG, "title+length")
+        else -> Decision(YoutubeImportMode.UNRESOLVED, "")
+    }
+
+    /**
+     * The title names an artist and a song: an " - " separator with
+     * something on both sides ("Frank Ocean - American Wedding"). Shape
+     * only — which side is which is the tracklist parser's business, not
+     * the mode's.
+     */
+    fun hasArtistTitleShape(title: String): Boolean {
+        val dash = title.indexOf(" - ")
+        if (dash < 0) return false
+        return title.substring(0, dash).isNotBlank() && title.substring(dash + 3).isNotBlank()
     }
 
     /**
@@ -1055,8 +1083,16 @@ class YoutubeImportSession(
         // automatically; anything else is neither, and the import asks —
         // nothing is fetched while it waits, and a video is only ever SPLIT
         // when its tracklist tiles it.
-        var mode = YoutubeMode.resolve(segments, info?.category, durationMs)
+        val decision = YoutubeMode.resolve(segments, info?.category, durationMs, title)
+        var mode = decision.mode
         if (mode == YoutubeImportMode.UNRESOLVED) {
+            // The readout carries the reason, so the next unresolved paste
+            // explains itself: what category the read saw (or that none was
+            // stated) and the duration it saw, with no tracklist to split.
+            readout.mode = "unresolved — neither a playlist video nor a single song"
+            readout.modeSignal = "no tracklist; category " +
+                (info?.category?.takeIf { it.isNotBlank() } ?: "unstated") +
+                "; duration ${durationMs / 1000}s"
             val choice = CompletableDeferred<Boolean>()
             oneSongChoice = choice
             state.value = YoutubeImportState.AwaitingOneSongChoice
@@ -1072,12 +1108,14 @@ class YoutubeImportSession(
         val songSegments: List<YtSegment> = when (mode) {
             YoutubeImportMode.PLAYLIST -> {
                 readout.mode = "playlist — split into songs"
-                readout.modeSignal = "tracklist"
+                readout.modeSignal = decision.signal
                 segments
             }
             YoutubeImportMode.ONE_SONG -> {
                 readout.mode = "whole video as one song"
-                if (readout.modeSignal.isBlank()) readout.modeSignal = "music+length"
+                // An automatic one-song save names its deciding signal; the
+                // override already named itself in modeSignal above.
+                if (decision.mode == YoutubeImportMode.ONE_SONG) readout.modeSignal = decision.signal
                 listOf(YoutubeMode.wholeSegment(title, info?.channel.orEmpty(), durationMs))
             }
             YoutubeImportMode.UNRESOLVED -> segments // unreachable: resolved above
