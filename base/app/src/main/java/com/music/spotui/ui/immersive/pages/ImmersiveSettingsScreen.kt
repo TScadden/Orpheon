@@ -245,6 +245,11 @@ private fun SourcesPage(navController: NavController, back: () -> Unit) {
     }
     val none = com.music.spotui.extensions.Extensions.sources(app.myspoti.extensions.Action.AUDIO_SOURCE).isEmpty() &&
         com.music.spotui.extensions.Extensions.sources(app.myspoti.extensions.Action.DOWNLOAD_SOURCE).isEmpty()
+    // The user's own converter service for YouTube imports (v46): its address and key.
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var converterBase by remember { mutableStateOf(com.music.spotui.data.preferences.YoutubeConverterPref.base(ctx)) }
+    var converterKey by remember { mutableStateOf(com.music.spotui.data.preferences.YoutubeConverterPref.key(ctx)) }
+    var converterEdit by remember { mutableStateOf<String?>(null) }
     ImmersivePage(title = stringResource(R.string.settings_sources_tab), onBack = back) {
         sourcesGroup(app.myspoti.extensions.Action.AUDIO_SOURCE, navController)
         sourcesGroup(app.myspoti.extensions.Action.DOWNLOAD_SOURCE, navController)
@@ -274,7 +279,85 @@ private fun SourcesPage(navController: NavController, back: () -> Unit) {
                 )
             }
         }
+        // The user's own converter service for YouTube imports (v46): asked first when set.
+        immersiveGroup("converter", headerRes = R.string.settings_converter_title, footerRes = R.string.settings_converter_detail) {
+            row {
+                ImmersiveGroupRow(
+                    stringResource(R.string.settings_converter_address),
+                    value = converterBase.ifBlank { stringResource(R.string.settings_converter_not_set) },
+                    chevron = true, onClick = { converterEdit = "address" },
+                )
+            }
+            row {
+                ImmersiveGroupRow(
+                    stringResource(R.string.settings_converter_key),
+                    value = if (converterKey.isBlank()) stringResource(R.string.settings_converter_not_set)
+                        else stringResource(R.string.settings_converter_set),
+                    chevron = true, onClick = { converterEdit = "key" },
+                )
+            }
+        }
     }
+    when (converterEdit) {
+        "address" -> ConverterEditDialog(
+            title = stringResource(R.string.settings_converter_address),
+            initial = converterBase,
+            onDismiss = { converterEdit = null },
+            onConfirm = { converterBase = it; com.music.spotui.data.preferences.YoutubeConverterPref.setBase(ctx, it); converterEdit = null },
+        )
+        "key" -> ConverterEditDialog(
+            title = stringResource(R.string.settings_converter_key),
+            initial = converterKey,
+            onDismiss = { converterEdit = null },
+            onConfirm = { converterKey = it; com.music.spotui.data.preferences.YoutubeConverterPref.setKey(ctx, it); converterEdit = null },
+        )
+    }
+}
+
+/**
+ * One converter field's editor (v46), in the name prompt's shape
+ * ([ImmersiveNameDialog]) but with an empty answer allowed: clearing a field
+ * is how the converter is turned off.
+ */
+@Composable
+private fun ConverterEditDialog(
+    title: String,
+    initial: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf(initial) }
+    ImmersiveAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, style = com.music.spotui.ui.immersive.Immersive.Headline) },
+        text = {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.08f), com.music.spotui.ui.immersive.Immersive.Button)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                androidx.compose.foundation.text.BasicTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    singleLine = true,
+                    textStyle = com.music.spotui.ui.immersive.Immersive.Body,
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(com.music.spotui.ui.immersive.Immersive.Accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text.trim()) }) {
+                Text(stringResource(R.string.playlist_save), style = com.music.spotui.ui.immersive.Immersive.BodyStrong.copy(color = com.music.spotui.ui.immersive.Immersive.Accent))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.lbl_cancel), style = com.music.spotui.ui.immersive.Immersive.BodyStrong)
+            }
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Playback

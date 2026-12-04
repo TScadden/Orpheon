@@ -1,6 +1,7 @@
 package com.music.spotui.data.api
 
 import android.content.Context
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,8 +50,17 @@ class YoutubeReadout(val videoId: String) {
     var chapterSegments: Int = 0
     /** Songs the description's timestamp list names. */
     var descriptionSegments: Int = 0
-    /** Songs the two readings merged into (0 = the no-cuts refusal). */
+    /** Songs the two readings merged into (0 = no tracklist). */
     var mergedSegments: Int = 0
+
+    /** The video's category, as its player microformat stated it ("Music", "People & Blogs", …). */
+    var category: String = ""
+
+    /** The mode the import resolved to ("playlist — split into songs" / "whole video as one song"). */
+    var mode: String = ""
+
+    /** The signal that decided the mode: "tracklist", "music+length", or "override". */
+    var modeSignal: String = ""
 
     /**
      * Which leg supplied the audio, when one did: "ladder ANDROID" for a
@@ -60,6 +70,14 @@ class YoutubeReadout(val videoId: String) {
      * Read details answers from, and a failure's readout is judged against.
      */
     var audioLeg: String = ""
+
+    /**
+     * The converter attempt's one line, when one was made (v46): the job's
+     * state history and how it ended — "job <id>: queued → working → done —
+     * audio supplied (12s)", or the failure it fell back from ("key refused
+     * (http 401)"). Empty when no converter is configured.
+     */
+    var converterHistory: String = ""
 
     fun text(): String = buildString {
         appendLine("YOUTUBE READ")
@@ -75,7 +93,10 @@ class YoutubeReadout(val videoId: String) {
         appendLine("chapters parsed: $chaptersParsed ($chapterSegments songs after cleaning)")
         appendLine("description songs: $descriptionSegments")
         appendLine("merged tracklist: $mergedSegments songs")
+        if (category.isNotBlank()) appendLine("category: $category")
+        if (mode.isNotBlank()) appendLine("mode: $mode (decided by: $modeSignal)")
         appendLine("audio leg: ${audioLeg.ifBlank { "none" }}")
+        if (converterHistory.isNotBlank()) appendLine("converter: $converterHistory")
     }.trimEnd()
 }
 
@@ -96,6 +117,8 @@ data class YtPlayerInfo(
     val title: String,
     /** The channel that posted the video (its author line). */
     val channel: String,
+    /** The video's category, as its player microformat states it ("Music", …); "" when no answer stated one. */
+    val category: String = "",
     val durationMs: Long,
     val description: String,
     val audio: YtAudioFormat?,
@@ -106,6 +129,40 @@ data class YtPlayerInfo(
     /** The answer carried a videoDetails object at all (some clients answer without one). */
     val hasVideoDetails: Boolean = false,
 )
+
+/** How one pasted video is imported: split into its songs, saved whole as one song, or neither yet. */
+enum class YoutubeImportMode { PLAYLIST, ONE_SONG, UNRESOLVED }
+
+/**
+ * Telling the two uses of a pasted video apart, from the read's own facts,
+ * in this order (v46):
+ *  1. PLAYLIST — a tracklist tiles the video (the merge rule's output names
+ *     at least two songs): the split flow, exactly as it has always run.
+ *  2. ONE_SONG — no tracklist, but the video's category is Music and its
+ *     length is a song's (at most [ONE_SONG_MAX_MS]): the whole video is one
+ *     song, saved whole with no further asking.
+ *  3. UNRESOLVED — neither: a long video, a non-music category, or facts too
+ *     thin to tell. The import asks the user, and fetches nothing meanwhile.
+ */
+object YoutubeMode {
+    /** The longest a video can run and still read as one song: 15 minutes. */
+    const val ONE_SONG_MAX_MS = 900_000L
+
+    fun resolve(segments: List<YtSegment>, category: String?, durationMs: Long): YoutubeImportMode = when {
+        segments.size >= 2 -> YoutubeImportMode.PLAYLIST
+        category?.trim().equals("Music", ignoreCase = true) && durationMs in 1..ONE_SONG_MAX_MS ->
+            YoutubeImportMode.ONE_SONG
+        else -> YoutubeImportMode.UNRESOLVED
+    }
+
+    /**
+     * The one segment a whole-video save cuts, matches, and publishes: the
+     * video's own span, its title as the song's title, its channel as the
+     * artist — an unreleased upload's only honest credits.
+     */
+    fun wholeSegment(title: String, channel: String, durationMs: Long): YtSegment =
+        YtSegment(0, durationMs, title, channel)
+}
 
 /**
  * Asking YouTube about one video, from the app, with no account: the public
@@ -299,6 +356,8 @@ object YoutubeInnertube {
         return YtPlayerInfo(
             title = vd?.optString("title").orEmpty(),
             channel = vd?.optString("author").orEmpty(),
+            category = root.optJSONObject("microformat")?.optJSONObject("playerMicroformatRenderer")
+                ?.optString("category").orEmpty(),
             durationMs = (vd?.optString("lengthSeconds")?.toLongOrNull() ?: 0L) * 1000,
             description = vd?.optString("shortDescription").orEmpty(),
             audio = best?.let {
@@ -369,6 +428,9 @@ object YoutubeInnertube {
         return YtPlayerInfo(
             title = facts.title.ifBlank { audioAnswer?.title.orEmpty() },
             channel = facts.channel.ifBlank { audioAnswer?.channel.orEmpty() },
+            category = facts.category.ifBlank {
+                answers.firstOrNull { it.category.isNotBlank() }?.category.orEmpty()
+            },
             durationMs = (listOf(facts) + answers).firstOrNull { it.durationMs > 0 }?.durationMs ?: 0L,
             description = answers.maxByOrNull { it.description.length }?.description.orEmpty(),
             audio = audioAnswer?.audio,
@@ -662,6 +724,23 @@ sealed interface YoutubeImportState {
     /** The audio is coming down: bytes so far of the whole (0 total = unstated). */
     data class Downloading(val doneBytes: Long, val totalBytes: Long) : YoutubeImportState
 
+    /** The user's converter is being handed the video (v46; see YoutubeConverter). */
+    data object ConverterAsking : YoutubeImportState
+
+    /** The converter is fetching the audio; [detail] is its own plain-words line, when it sends one. */
+    data class ConverterFetching(val detail: String) : YoutubeImportState
+
+    /** The converter's finished file is coming down: bytes so far of the whole (0 total = unstated). */
+    data class ConverterDownloading(val doneBytes: Long, val totalBytes: Long) : YoutubeImportState
+
+    /**
+     * The video is neither a playlist video (no tracklist tiles it) nor
+     * plainly one song (not stated Music, or longer than a song runs):
+     * nothing has been fetched, and the import waits on the user's word —
+     * save the whole video as one song anyway, or close it unfetched.
+     */
+    data object AwaitingOneSongChoice : YoutubeImportState
+
     /**
      * No ladder rung offered audio: the video's own player is being asked in
      * a WebView page the dialog shows (see YoutubeWebAudioSession) — the
@@ -738,6 +817,118 @@ internal fun isCatalogMatch(
 ): Boolean = completed.catalogKey.isNotBlank() && completed.durationMs == probe.durationMs
 
 /**
+ * The hunt for one video's audio, whole, in one file — everything after the
+ * import's mode has resolved (see [YoutubeImportSession]): a playlist
+ * video's split, or a one-song save.
+ *
+ * In order:
+ *  1. The user's own converter, when one is configured ([YoutubeConverter]):
+ *     it fetches the audio on the user's machine with yt-dlp, the fetching
+ *     an in-app client cannot do itself. ANY failure of the attempt —
+ *     unreachable, the key refused, an error state, the budget spent — is
+ *     noted ([converterFellBack], [onConverterFallback]) and the hunt
+ *     carries on built-in: the converter is an accelerator, never a new
+ *     dead end.
+ *  2. A ladder rung's direct offer, downloaded resumably as before.
+ *  3. The WebView leg ([YoutubeWebAudioSession]): the video's own player in
+ *     a page the dialog shows, handing over the file it assembled from the
+ *     player's own stream (see YoutubeWebAudio).
+ *
+ * The collaborators are constructor seams with production defaults, so a
+ * test can stand in for the converter and the WebView leg and pin the
+ * order and the fallback against a fake converter server.
+ */
+internal class YoutubeAudioHunt(
+    private val context: Context,
+    private val videoId: String,
+    private val pageUrl: String,
+    private val readout: YoutubeReadout,
+    private val cancelled: AtomicBoolean,
+    private val converterConfig: YoutubeConverterConfig?,
+    private val onState: (YoutubeImportState) -> Unit,
+    private val onWebSession: (YoutubeWebAudioSession) -> Unit,
+    private val onConverterFallback: () -> Unit = {},
+    private val converterFetch: suspend (File, (YoutubeConverter.Phase) -> Unit) -> YoutubeConverter.Result =
+        { dest, onPhase ->
+            YoutubeConverter.fetch(converterConfig!!, pageUrl, dest, cancelled, readout, onPhase = onPhase)
+        },
+    private val makeWebSession: (Context, String, YoutubeReadout) -> YoutubeWebAudioSession =
+        { c, id, ro -> YoutubeWebAudioSession(c, id, ro) },
+    private val webRun: suspend (YoutubeWebAudioSession) -> YtWebAudioFile? = { it.run() },
+) {
+    /** The converter was configured and asked, and failed: the built-in hunt is carrying the import. */
+    var converterFellBack: Boolean = false
+        private set
+
+    sealed interface Outcome {
+        /** The audio, whole, in [file], and the mime the split cuts it as. */
+        data class Got(val file: File, val mimeType: String) : Outcome
+
+        /** No way in supplied the audio; [failure] says why, plainly. */
+        data class Failed(val failure: YoutubeFailure) : Outcome
+    }
+
+    suspend fun hunt(info: YtPlayerInfo?, dir: File): Outcome {
+        // 1. The converter, when configured.
+        if (converterConfig != null) {
+            val dest = File(dir, "$videoId-converter.part")
+            dest.delete()
+            val result = converterFetch(dest) { phase ->
+                onState(
+                    when (phase) {
+                        YoutubeConverter.Phase.Asking -> YoutubeImportState.ConverterAsking
+                        is YoutubeConverter.Phase.Fetching -> YoutubeImportState.ConverterFetching(phase.detail)
+                        is YoutubeConverter.Phase.Downloading ->
+                            YoutubeImportState.ConverterDownloading(phase.doneBytes, phase.totalBytes)
+                    },
+                )
+            }
+            if (cancelled.get()) return Outcome.Failed(YoutubeFailure.Cancelled)
+            if (result is YoutubeConverter.Result.Ok) return Outcome.Got(result.file, result.mimeType)
+            converterFellBack = true
+            onConverterFallback()
+        }
+        // 2. A ladder rung's direct offer.
+        val ladderAudio = info?.audio
+        if (ladderAudio != null) {
+            val part = File(dir, "$videoId-${ladderAudio.itag}.part")
+            onState(YoutubeImportState.Downloading(part.length(), ladderAudio.contentLength))
+            val ok = withContext(Dispatchers.IO) {
+                YoutubeDownload.download(ladderAudio.url, part, ladderAudio.contentLength, cancelled) { done, total ->
+                    onState(YoutubeImportState.Downloading(done, total))
+                }
+            }
+            if (!ok) {
+                return Outcome.Failed(
+                    if (cancelled.get()) YoutubeFailure.Cancelled else YoutubeFailure.DownloadFailed,
+                )
+            }
+            return Outcome.Got(part, ladderAudio.mimeType)
+        }
+        // 3. The WebView leg.
+        if (cancelled.get()) return Outcome.Failed(YoutubeFailure.Cancelled)
+        val web = makeWebSession(context, videoId, readout)
+        onWebSession(web)
+        onState(YoutubeImportState.FetchingWebAudio)
+        val got = webRun(web)
+        if (cancelled.get()) return Outcome.Failed(YoutubeFailure.Cancelled)
+        if (got == null) {
+            val ladderDetail = when {
+                info == null -> "the video's page did not answer"
+                info.cipherOnly -> "every audio it offered is signature-locked"
+                info.playability.isNotBlank() && info.playability != "OK" ->
+                    "YouTube states this video as ${info.playability.lowercase().replace('_', ' ')}"
+                else -> "no downloadable audio was offered"
+            }
+            return Outcome.Failed(
+                YoutubeFailure.AudioUnavailable("$ladderDetail; ${web.failureDetail}"),
+            )
+        }
+        return Outcome.Got(got.file, got.mimeType)
+    }
+}
+
+/**
  * One YouTube import's work, in the Amazon read session's shape: a YouTube-to-
  * audio converter with a splitter in the same pass. Paste a watch link, and —
  * only when the video marks its song cuts (chapters, or a timestamp list in
@@ -751,14 +942,23 @@ internal fun isCatalogMatch(
  * audio YouTube won't hand over, a song that won't cut — never a silent
  * empty result.
  *
- * Where the audio comes from, in order: a ladder rung's direct offer
- * ([YoutubeInnertube]); when no rung offers any — YouTube increasingly
- * reserves playback for real player sessions, and states a raw client's
- * request UNPLAYABLE (readout, 2026-12-02) — the WebView leg
- * ([YoutubeWebAudioSession]): the video's own player in a page the dialog
- * shows, and the audio that player itself receives.
+ * Where the audio comes from, in order: the user's own converter, when one
+ * is configured (v46, [YoutubeConverter] — it fetches with yt-dlp on the
+ * user's own machine, the fetching an in-app client cannot do); then a
+ * ladder rung's direct offer ([YoutubeInnertube]); when no rung offers any
+ * — YouTube increasingly reserves playback for real player sessions, and
+ * states a raw client's request UNPLAYABLE (readout, 2026-12-02) — the
+ * WebView leg ([YoutubeWebAudioSession]): the video's own player in a page
+ * the dialog shows, and the audio that player itself receives. That hunt is
+ * [YoutubeAudioHunt]'s; this session reads, gates on the tracklist, then
+ * cuts and matches what the hunt brings.
  */
-class YoutubeImportSession(private val context: Context, private val videoId: String) {
+class YoutubeImportSession(
+    private val context: Context,
+    private val videoId: String,
+    /** The link as pasted — what the converter is handed, verbatim. */
+    private val pageUrl: String = "https://www.youtube.com/watch?v=$videoId",
+) {
     val state = MutableStateFlow<YoutubeImportState>(YoutubeImportState.Reading)
 
     /** What the read actually met, leg by leg — the dialog's Read details shows it on a failure. */
@@ -769,24 +969,63 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
      * shows its page when the state is [YoutubeImportState.FetchingWebAudio].
      */
     val webAudio = MutableStateFlow<YoutubeWebAudioSession?>(null)
+
+    /**
+     * The converter was configured and asked, and failed: the built-in hunt
+     * is carrying the import. The dialog says so over the hunt's own status
+     * lines, so the fallback is never a silent change of plan.
+     */
+    val converterFellBack = MutableStateFlow(false)
+
     private val cancelled = AtomicBoolean(false)
     private var job: Job? = null
+
+    /** The standing question while the state is [YoutubeImportState.AwaitingOneSongChoice]. */
+    private var oneSongChoice: CompletableDeferred<Boolean>? = null
+
+    /** The dialog's "Save it as one song anyway": the whole-video save proceeds. */
+    fun saveAsOneSongAnyway() {
+        oneSongChoice?.complete(true)
+    }
+
+    /** The read legs, named so a test can stand in for them (production: the real reads). */
+    internal var infoReader: suspend (String, YoutubeReadout) -> YtPlayerInfo? =
+        { id, ro -> YoutubeInnertube.player(id, ro) }
+    internal var chaptersReader: suspend (String, YoutubeReadout) -> List<YtRawChapter> =
+        { id, ro -> YoutubeWatchPage.fetchChapters(id, ro) }
+
+    /** The audio hunt, built per run (a test can stand in for it). */
+    internal var huntFactory: (File) -> YoutubeAudioHunt = { dir ->
+        YoutubeAudioHunt(
+            context = context,
+            videoId = videoId,
+            pageUrl = pageUrl,
+            readout = readout,
+            cancelled = cancelled,
+            converterConfig = com.music.spotui.data.preferences.YoutubeConverterPref.config(context),
+            onState = { state.value = it },
+            onWebSession = { webAudio.value = it },
+            onConverterFallback = { converterFellBack.value = true },
+        )
+    }
 
     fun start(scope: CoroutineScope) {
         job?.cancel()
         job = scope.launch { run() }
     }
 
-    /** Stops the work: the download's call closes; songs already cut are kept and counted. */
+    /** Stops the work: the downloads' calls close; songs already cut are kept and counted. */
     fun cancel() {
         cancelled.set(true)
+        oneSongChoice?.complete(false)
         YoutubeDownload.activeCall.get()?.cancel()
+        YoutubeConverter.activeCall.get()?.cancel()
         webAudio.value?.cancel()
     }
 
     private suspend fun run() {
-        val info = YoutubeInnertube.player(videoId, readout)
-        val chapters = YoutubeWatchPage.fetchChapters(videoId, readout)
+        val info = infoReader(videoId, readout)
+        val chapters = chaptersReader(videoId, readout)
         if (cancelled.get()) {
             state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
             return
@@ -809,78 +1048,68 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
         readout.descriptionSegments =
             YoutubeTracklist.fromDescription(info?.description.orEmpty(), durationMs).size
         readout.mergedSegments = segments.size
-        if (segments.isEmpty()) {
-            // The gate, before any audio is acquired or downloaded: only
-            // videos that mark their cuts can be split at all.
-            state.value = YoutubeImportState.Failed(YoutubeFailure.NoTracklist(title))
-            return
+        readout.category = info?.category.orEmpty()
+        // Which import this is, decided from the read's own facts (see
+        // YoutubeMode): a tracklist makes it a playlist; no tracklist on a
+        // Music video of song length makes it one song, saved whole
+        // automatically; anything else is neither, and the import asks —
+        // nothing is fetched while it waits, and a video is only ever SPLIT
+        // when its tracklist tiles it.
+        var mode = YoutubeMode.resolve(segments, info?.category, durationMs)
+        if (mode == YoutubeImportMode.UNRESOLVED) {
+            val choice = CompletableDeferred<Boolean>()
+            oneSongChoice = choice
+            state.value = YoutubeImportState.AwaitingOneSongChoice
+            val override = choice.await() && !cancelled.get()
+            oneSongChoice = null
+            if (!override) {
+                state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
+                return
+            }
+            mode = YoutubeImportMode.ONE_SONG
+            readout.modeSignal = "override"
         }
-        // The audio, whole, in one file, and the mime the split cuts it as.
-        // Two ways in: a ladder rung's direct offer, downloaded as before;
-        // or — when no rung offered audio — the WebView leg: the video's own
-        // player in a page the dialog shows, handing over the file it
-        // assembled from the player's own stream (see YoutubeWebAudio). The
-        // cuts gate above has already run: a video with no tracklist never
-        // reaches either way in.
+        val songSegments: List<YtSegment> = when (mode) {
+            YoutubeImportMode.PLAYLIST -> {
+                readout.mode = "playlist — split into songs"
+                readout.modeSignal = "tracklist"
+                segments
+            }
+            YoutubeImportMode.ONE_SONG -> {
+                readout.mode = "whole video as one song"
+                if (readout.modeSignal.isBlank()) readout.modeSignal = "music+length"
+                listOf(YoutubeMode.wholeSegment(title, info?.channel.orEmpty(), durationMs))
+            }
+            YoutubeImportMode.UNRESOLVED -> segments // unreachable: resolved above
+        }
+        // The audio, whole, in one file, and the mime the split cuts it as —
+        // the hunt's work (converter first when configured, then the ladder,
+        // then the WebView leg). The mode is resolved by now: a no-tracklist
+        // video reaches the hunt only as a one-song save, decided by its
+        // facts or by the user's tap — never as a split.
         val dir = File(context.cacheDir, "youtube-import").apply { mkdirs() }
-        var source: File? = null
-        var sourceMime = ""
-        val ladderAudio = info?.audio
-        if (ladderAudio != null) {
-            val part = File(dir, "$videoId-${ladderAudio.itag}.part")
-            state.value = YoutubeImportState.Downloading(part.length(), ladderAudio.contentLength)
-            val ok = withContext(Dispatchers.IO) {
-                YoutubeDownload.download(ladderAudio.url, part, ladderAudio.contentLength, cancelled) { done, total ->
-                    state.value = YoutubeImportState.Downloading(done, total)
-                }
+        val source: File
+        val sourceMime: String
+        when (val outcome = huntFactory(dir).hunt(info, dir)) {
+            is YoutubeAudioHunt.Outcome.Got -> {
+                source = outcome.file
+                sourceMime = outcome.mimeType
             }
-            if (!ok) {
-                state.value = YoutubeImportState.Failed(
-                    if (cancelled.get()) YoutubeFailure.Cancelled else YoutubeFailure.DownloadFailed,
-                )
+            is YoutubeAudioHunt.Outcome.Failed -> {
+                state.value = YoutubeImportState.Failed(outcome.failure)
                 return
             }
-            source = part
-            sourceMime = ladderAudio.mimeType
-        } else {
-            if (cancelled.get()) {
-                state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
-                return
-            }
-            val web = YoutubeWebAudioSession(context, videoId, readout)
-            webAudio.value = web
-            state.value = YoutubeImportState.FetchingWebAudio
-            val got = web.run()
-            if (cancelled.get()) {
-                state.value = YoutubeImportState.Failed(YoutubeFailure.Cancelled)
-                return
-            }
-            if (got == null) {
-                val ladderDetail = when {
-                    info == null -> "the video's page did not answer"
-                    info.cipherOnly -> "every audio it offered is signature-locked"
-                    info.playability.isNotBlank() && info.playability != "OK" ->
-                        "YouTube states this video as ${info.playability.lowercase().replace('_', ' ')}"
-                    else -> "no downloadable audio was offered"
-                }
-                state.value = YoutubeImportState.Failed(
-                    YoutubeFailure.AudioUnavailable("$ladderDetail; ${web.failureDetail}"),
-                )
-                return
-            }
-            source = got.file
-            sourceMime = got.mimeType
         }
-        val sourceFile = source!!
+        val sourceFile = source
         val sourceExt = YoutubeSplit.extForMime(sourceMime)
         // The audio is whole: cut every song out of it (to temp files — nothing
         // is published yet; which cuts land as files is the match's decision).
         val album = title.ifBlank { "YouTube video" }
         val cuts = LinkedHashMap<Int, File>()
         val missed = ArrayList<String>()
-        for ((i, seg) in segments.withIndex()) {
+        for ((i, seg) in songSegments.withIndex()) {
             if (cancelled.get()) break
-            state.value = YoutubeImportState.Cutting(cuts.size + missed.size, segments.size, seg.title)
+            state.value = YoutubeImportState.Cutting(cuts.size + missed.size, songSegments.size, seg.title)
             val cutFile = File(dir, "$videoId-${i + 1}.$sourceExt")
             val ok = withContext(Dispatchers.IO) { YoutubeSplit.cut(sourceFile, seg, sourceMime, cutFile) }
             if (ok) cuts[i] = cutFile else {
@@ -905,7 +1134,7 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
         if (!cancelled.get()) {
             state.value = YoutubeImportState.Matching
             val probes = cuts.keys.map { i ->
-                val seg = segments[i]
+                val seg = songSegments[i]
                 com.music.spotui.data.local.ImportedSong(
                     key = "", spotifyTrackId = "", title = seg.title, artist = seg.artist,
                     album = "", durationMs = seg.durationMs, coverUrl = "",
@@ -926,7 +1155,7 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
         var savedLocal = 0
         for ((i, cutFile) in cuts) {
             if (cancelled.get()) break
-            val seg = segments[i]
+            val seg = songSegments[i]
             val match = completedByIndex[i]
             if (match != null) {
                 rows += com.music.spotui.extensions.ExtensionAudio.localTrack(
@@ -960,7 +1189,7 @@ class YoutubeImportSession(private val context: Context, private val videoId: St
         val added = com.music.spotui.data.local.LocalPlaylists.addAll(playlist.id, rows)
         com.music.spotui.data.local.LocalMusic.invalidate()
         state.value = YoutubeImportState.Done(
-            playlist.id, name, added.added, segments.size, missed,
+            playlist.id, name, added.added, songSegments.size, missed,
             foundReal = foundReal, savedLocal = savedLocal,
         )
     }

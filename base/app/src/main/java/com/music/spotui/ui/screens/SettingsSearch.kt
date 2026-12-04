@@ -14,6 +14,7 @@ internal class SettingsEntry(val title: Int, val detail: Int, val place: String)
 internal object SettingsSearch {
     val immersive: List<SettingsEntry> = listOf(
         SettingsEntry(R.string.settings_sources_tab, 0, "Sources"),
+        SettingsEntry(R.string.settings_converter_title, R.string.settings_converter_detail, "Sources"),
         SettingsEntry(R.string.settings_transitions_title, R.string.settings_transitions_detail, "Crossfade"),
         SettingsEntry(R.string.accounts_title, 0, "Accounts"),
         SettingsEntry(R.string.settings_account_provider_title, R.string.settings_account_provider_detail, "Accounts"),
@@ -119,6 +120,7 @@ internal object SettingsSearch {
         SettingsEntry(R.string.settings_auto_update_title, R.string.settings_auto_update_detail, "5"),
         SettingsEntry(R.string.settings_section_playback, 0, "0"),
         SettingsEntry(R.string.settings_sources_tab, 0, "1"),
+        SettingsEntry(R.string.settings_converter_title, R.string.settings_converter_detail, "1"),
         SettingsEntry(R.string.extensions_title, 0, "1"),
         SettingsEntry(R.string.settings_section_lyrics, 0, "2"),
         SettingsEntry(R.string.settings_section_downloads, 0, "3"),
