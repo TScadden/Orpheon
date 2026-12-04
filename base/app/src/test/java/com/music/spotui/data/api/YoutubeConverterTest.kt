@@ -559,6 +559,41 @@ class YoutubeConverterFlowTest {
     }
 
     @Test
+    fun aLyricsUploadWithAnArtistDashTitleIsOneSongWithoutAsking() {
+        val context = RuntimeEnvironment.getApplication()
+        val audio = ByteArray(4096) { (it % 251).toByte() }
+        val server = YoutubeConverterTestFixtures.server(audio)
+        try {
+            com.music.spotui.data.preferences.YoutubeConverterPref.setBase(context, server.base)
+            com.music.spotui.data.preferences.YoutubeConverterPref.setKey(context, "secret")
+            val session = YoutubeImportSession(context, "vid", "https://youtu.be/vid")
+            session.infoReader = { _, _ ->
+                // Tyson's 2026-12-04 paste: the answers stated NO category,
+                // the title names artist and song, ~5 minutes. Since v47
+                // that resolves ONE_SONG by title+length on its own — the
+                // one-song question is never shown.
+                YtPlayerInfo(
+                    title = "Frank Ocean - American Wedding", channel = "LYRICA DRIFT",
+                    durationMs = 300_000, description = "", audio = null,
+                    playability = "OK", cipherOnly = false, hasVideoDetails = true,
+                )
+            }
+            session.chaptersReader = { _, _ -> emptyList() }
+            val scope = CoroutineScope(Dispatchers.Default)
+            session.start(scope)
+            val end = awaitState(session) { it is YoutubeImportState.Failed }
+            assertTrue("expected the import to run its course, was $end", end is YoutubeImportState.Failed)
+            assertEquals(1, server.requests.count { it.method == "POST" && it.path == "/convert" })
+            assertEquals("whole video as one song", session.readout.mode)
+            assertEquals("title+length", session.readout.modeSignal)
+            assertEquals("converter", session.readout.audioLeg)
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun anUnresolvedPasteWithNoConverterSurvivesTheOverrideTap() {
         val context = RuntimeEnvironment.getApplication()
         val audio = ByteArray(4096) { (it % 251).toByte() }
@@ -587,6 +622,17 @@ class YoutubeConverterFlowTest {
             // neither — the import waits on the user's word.
             val waiting = awaitState(session) { it is YoutubeImportState.AwaitingOneSongChoice }
             assertTrue("expected the one-song question, was $waiting", waiting is YoutubeImportState.AwaitingOneSongChoice)
+            // While it waits, the readout already explains why: no
+            // tracklist, the category the read saw (here: none stated),
+            // and the duration it saw.
+            assertEquals(
+                "unresolved — neither a playlist video nor a single song",
+                session.readout.mode,
+            )
+            assertEquals(
+                "no tracklist; category unstated; duration 300s",
+                session.readout.modeSignal,
+            )
             // The override tap: the hunt runs built-in (the ladder's offer,
             // really downloaded), and the import runs its course — under
             // Robolectric the cut cannot run, so it ends at NothingCut,
