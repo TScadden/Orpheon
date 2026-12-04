@@ -6,7 +6,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -115,7 +114,7 @@ class YoutubeConverterTest {
             ByteArray(8) + payload.toByteArray(Charsets.UTF_8)
 
     private fun fakeWebm(payload: String): ByteArray =
-        byteArrayOf(0x1A, 0x45, 0xDF, 0xA3.toByte()) + payload.toByteArray(Charsets.UTF_8)
+        byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()) + payload.toByteArray(Charsets.UTF_8)
 
     private fun tempDest(): File {
         val dir = Files.createTempDirectory("converter-test").toFile()
@@ -155,7 +154,7 @@ class YoutubeConverterTest {
                 "https://youtu.be/vid1", dest, AtomicBoolean(false), readout,
                 budgetMs = 30_000, pollMs = 25,
             ) { phases += it }
-            val ok = result as? YoutubeConverter.Result.Ok ?: fail("expected Ok, was $result")
+            val ok = result as? YoutubeConverter.Result.Ok ?: throw AssertionError("expected Ok, was $result")
             assertTrue(dest.readBytes().contentEquals(audio))
             assertEquals("audio/mp4", ok.mimeType)
             // The split seam: the session cuts this file under this mime.
@@ -189,7 +188,7 @@ class YoutubeConverterTest {
                 "https://youtu.be/vid2", tempDest(), AtomicBoolean(false), null,
                 budgetMs = 30_000, pollMs = 25,
             )
-            val ok = result as? YoutubeConverter.Result.Ok ?: fail("expected Ok, was $result")
+            val ok = result as? YoutubeConverter.Result.Ok ?: throw AssertionError("expected Ok, was $result")
             assertEquals("audio/webm", ok.mimeType)
             assertEquals("webm", YoutubeSplit.extForMime(ok.mimeType))
         } finally {
@@ -215,7 +214,7 @@ class YoutubeConverterTest {
                 "https://youtu.be/vid3", tempDest(), AtomicBoolean(false), readout,
                 budgetMs = 30_000, pollMs = 25,
             )
-            val failed = result as? YoutubeConverter.Result.Failed ?: fail("expected Failed, was $result")
+            val failed = result as? YoutubeConverter.Result.Failed ?: throw AssertionError("expected Failed, was $result")
             assertTrue(failed.reason, failed.reason.contains("converter error"))
             assertTrue(failed.reason, failed.reason.contains("yt-dlp found nothing"))
             assertTrue(readout.converterHistory, readout.converterHistory.contains("error"))
@@ -236,7 +235,7 @@ class YoutubeConverterTest {
                 "https://youtu.be/vid4", tempDest(), AtomicBoolean(false), readout,
                 budgetMs = 30_000, pollMs = 25,
             )
-            val failed = result as? YoutubeConverter.Result.Failed ?: fail("expected Failed, was $result")
+            val failed = result as? YoutubeConverter.Result.Failed ?: throw AssertionError("expected Failed, was $result")
             assertEquals("key refused", failed.reason)
             assertTrue(readout.converterHistory, readout.converterHistory.contains("key refused"))
             assertEquals("", readout.audioLeg)
@@ -255,7 +254,7 @@ class YoutubeConverterTest {
             "https://youtu.be/vid5", tempDest(), AtomicBoolean(false), readout,
             budgetMs = 30_000, pollMs = 25,
         )
-        val failed = result as? YoutubeConverter.Result.Failed ?: fail("expected Failed, was $result")
+        val failed = result as? YoutubeConverter.Result.Failed ?: throw AssertionError("expected Failed, was $result")
         assertEquals("unreachable", failed.reason)
         assertTrue(readout.converterHistory, readout.converterHistory.contains("unreachable"))
     }
@@ -277,7 +276,7 @@ class YoutubeConverterTest {
                 "https://youtu.be/vid6", tempDest(), AtomicBoolean(false), null,
                 budgetMs = 400, pollMs = 50,
             )
-            val failed = result as? YoutubeConverter.Result.Failed ?: fail("expected Failed, was $result")
+            val failed = result as? YoutubeConverter.Result.Failed ?: throw AssertionError("expected Failed, was $result")
             assertEquals("timed out", failed.reason)
         } finally {
             server.close()
@@ -328,7 +327,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun theConverterSuppliesTheAudioAndNothingElseIsAsked() = runBlocking {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val audio = byteArrayOf(0, 0, 0, 24) + "ftyp".toByteArray() + "converter audio".toByteArray()
         val server = YoutubeConverterTestFixtures.server(audio)
         try {
@@ -338,7 +337,7 @@ class YoutubeConverterFlowTest {
             val ladder = YtAudioFormat(140, "audio/mp4", 128_000, 10, server.base + "/ladder")
             val outcome = hunt(context, readout, YoutubeConverterConfig(server.base, "secret"), fellBack, null)
                 .hunt(info(ladder), dir)
-            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: fail("expected Got, was $outcome")
+            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: throw AssertionError("expected Got, was $outcome")
             assertTrue(got.file.readBytes().contentEquals(audio))
             assertEquals("audio/mp4", got.mimeType)
             assertFalse(fellBack.get())
@@ -351,7 +350,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun aConverterErrorFallsBackToTheLadderOffer() = runBlocking {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val ladderBytes = ByteArray(2048) { (it % 251).toByte() }
         val server = YoutubeConverterTestFixtures.errorServer(ladderBytes)
         try {
@@ -361,7 +360,7 @@ class YoutubeConverterFlowTest {
             val ladder = YtAudioFormat(140, "audio/mp4", 128_000, ladderBytes.size.toLong(), server.base + "/ladder")
             val outcome = hunt(context, readout, YoutubeConverterConfig(server.base, "secret"), fellBack, null)
                 .hunt(info(ladder), dir)
-            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: fail("expected Got, was $outcome")
+            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: throw AssertionError("expected Got, was $outcome")
             assertTrue(got.file.readBytes().contentEquals(ladderBytes))
             assertTrue(fellBack.get())
         } finally {
@@ -371,7 +370,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun aRefusedKeyFallsBackToTheWebLegAndTheReadoutNotesIt() = runBlocking {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val server = YoutubeConverterTestFixtures.refusingServer()
         try {
             val readout = YoutubeReadout("vid")
@@ -380,7 +379,7 @@ class YoutubeConverterFlowTest {
             val webFile = File(dir, "web.webm").apply { writeBytes(byteArrayOf(9, 8, 7)) }
             val outcome = hunt(context, readout, YoutubeConverterConfig(server.base, "wrong"), fellBack, webFile)
                 .hunt(info(null), dir)
-            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: fail("expected Got, was $outcome")
+            val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: throw AssertionError("expected Got, was $outcome")
             assertEquals(webFile, got.file)
             assertEquals("audio/webm", got.mimeType)
             assertTrue(fellBack.get())
@@ -392,7 +391,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun anUnreachableConverterFallsBackToo() = runBlocking {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         val readout = YoutubeReadout("vid")
         val fellBack = AtomicBoolean(false)
@@ -400,7 +399,7 @@ class YoutubeConverterFlowTest {
         val webFile = File(dir, "web.webm").apply { writeBytes(byteArrayOf(1, 2, 3)) }
         val outcome = hunt(context, readout, YoutubeConverterConfig("http://127.0.0.1:$port", "secret"), fellBack, webFile)
             .hunt(info(null), dir)
-        val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: fail("expected Got, was $outcome")
+        val got = outcome as? YoutubeAudioHunt.Outcome.Got ?: throw AssertionError("expected Got, was $outcome")
         assertEquals(webFile, got.file)
         assertTrue(fellBack.get())
     }
@@ -423,7 +422,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun aVideoThatIsNeitherWaitsForTheOverrideAndAsksNothingUntilItComes() {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val audio = byteArrayOf(0, 0, 0, 24) + "ftyp".toByteArray() + "x".toByteArray()
         val server = YoutubeConverterTestFixtures.server(audio)
         try {
@@ -467,7 +466,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun aMusicVideoOfSongLengthIsSavedWholeAutomatically() {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val audio = byteArrayOf(0, 0, 0, 24) + "ftyp".toByteArray() + "x".toByteArray()
         val server = YoutubeConverterTestFixtures.server(audio)
         try {
@@ -502,7 +501,7 @@ class YoutubeConverterFlowTest {
 
     @Test
     fun thePrefNeedsBothFieldsAndTrimsTheAddress() {
-        val context = RuntimeEnvironment.getApplication<android.content.Context>()
+        val context = RuntimeEnvironment.getApplication()
         val pref = com.music.spotui.data.preferences.YoutubeConverterPref
         pref.setBase(context, "  http://pi.local:9000/ ")
         pref.setKey(context, "")
