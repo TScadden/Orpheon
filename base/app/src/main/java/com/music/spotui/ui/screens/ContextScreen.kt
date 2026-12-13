@@ -65,6 +65,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -652,6 +653,8 @@ private fun ContextContent(navController: NavController, vm: ContextViewModel, p
     var albumMenu by remember { mutableStateOf(false) }
     var importedMenu by remember { mutableStateOf(false) }
     var importedRenaming by remember { mutableStateOf(false) }
+    var importedAdding by remember { mutableStateOf(false) }
+    var importedSyncing by remember { mutableStateOf(false) }
     var addingSongs by remember { mutableStateOf(false) }
     var leaveAsk by remember { mutableStateOf(false) }
     // The profile id comes once per session (and is no Compose state): `name` is set just before it,
@@ -743,7 +746,17 @@ private fun ContextContent(navController: NavController, vm: ContextViewModel, p
             navController.navigateUp()
         },
         onDismiss = { importedMenu = false },
+        onAddAll = { importedMenu = false; importedAdding = true },
+        onSync = com.music.spotui.data.local.ImportedPlaylists.playlists[p.uri.substringAfterLast(':')]
+            ?.takeIf { com.music.spotui.data.api.PlaylistSync.sourceOf(it) != null }
+            ?.let { { importedMenu = false; importedSyncing = true } },
     )
+    if (importedAdding) com.music.spotui.ui.components.AddCollectionToPlaylistSheet(
+        sourceUri = p.uri, title = stringResource(R.string.add_all_songs_to),
+    ) { importedAdding = false }
+    if (importedSyncing) com.music.spotui.data.local.ImportedPlaylists.playlists[p.uri.substringAfterLast(':')]?.let { playlist ->
+        com.music.spotui.ui.screens.ImportedSyncDialog(playlist, onDismiss = { importedSyncing = false; vm.reload() })
+    }
     if (importedRenaming) NameDialog(stringResource(R.string.local_rename), p.name, stringResource(R.string.local_rename),
         onDismiss = { importedRenaming = false }) { newName ->
         importedRenaming = false
@@ -1840,11 +1853,29 @@ internal fun ImportedPlaylistMenuSheet(
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
+    /** "Add all songs to…" (v51): every song into another playlist. */
+    onAddAll: (() -> Unit)? = null,
+    /** "Sync with source" (v51), offered only where a live source exists. */
+    onSync: (() -> Unit)? = null,
 ) {
     com.music.spotui.ui.components.LookSheet(onDismissRequest = onDismiss, containerColor = tone(0xFF282828)) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
             Text(name, color = AppText, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(20.dp, 0.dp, 20.dp, 8.dp))
+            if (onAddAll != null) Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onAddAll).padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Icon(androidx.compose.material.icons.Icons.Outlined.AddCircleOutline, null, tint = AppMuted, modifier = Modifier.size(24.dp))
+                Text(stringResource(R.string.add_all_songs_to), color = AppText, fontSize = 16.sp, modifier = Modifier.padding(start = 16.dp))
+            }
+            if (onSync != null) Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onSync).padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Icon(androidx.compose.material.icons.Icons.Outlined.Sync, null, tint = AppMuted, modifier = Modifier.size(24.dp))
+                Text(stringResource(R.string.sync_with_source), color = AppText, fontSize = 16.sp, modifier = Modifier.padding(start = 16.dp))
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().clickable(onClick = onRename).padding(horizontal = 20.dp, vertical = 12.dp),

@@ -648,6 +648,17 @@
     <string name="library_chip_podcasts">Podcasts</string>
     <string name="library_chip_songs">Songs</string>
     <string name="add_playlist_to_playlist">Add playlist to another playlist</string>
+    <string name="add_all_songs_to">Add all songs to…</string>
+    <string name="playlist_open">Open</string>
+    <string name="sync_with_source">Sync with source</string>
+    <string name="sync_title">Sync playlist</string>
+    <string name="sync_reading">Reading the source…</string>
+    <plurals name="sync_new_songs">
+        <item quantity="one">%d new song added</item>
+        <item quantity="other">%d new songs added</item>
+    </plurals>
+    <string name="sync_up_to_date">Already up to date</string>
+    <string name="sync_failed">Couldn\'t sync with the source</string>
     <string name="add_collection_reading">Reading the songs…</string>
     <string name="add_collection_nothing">Nothing to add</string>
     <string name="add_collection_done">Added %1$d songs to %2$s</string>

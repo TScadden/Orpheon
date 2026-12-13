@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -189,6 +190,7 @@ fun ImmersiveLocalPlaylistScreen(navController: NavController, id: String) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
+    var addingAll by remember { mutableStateOf(false) }
     // A row's own menu (⋯ on the row): edit its title / artist, or take it out. A long press
     // no longer opens it — it starts a multi-select instead (below); the ⋯ stays.
     var rowMenu by remember { mutableStateOf<com.music.spotui.data.local.LocalItem?>(null) }
@@ -229,7 +231,11 @@ fun ImmersiveLocalPlaylistScreen(navController: NavController, id: String) {
     rowEditing?.let { item ->
         com.music.spotui.ui.screens.EditLocalItemDialog(item) { rowEditing = null }
     }
+    if (addingAll) com.music.spotui.ui.components.AddCollectionToPlaylistSheet(
+        sourceUri = "scadify:local:$id", title = stringResource(R.string.add_all_songs_to),
+    ) { addingAll = false }
     if (menu) ImmersiveSheet(onDismiss = { menu = false }) {
+        ImmersiveSheetRow(Icons.Rounded.AddCircleOutline, stringResource(R.string.add_all_songs_to), onClick = { menu = false; addingAll = true })
         ImmersiveSheetRow(Icons.Rounded.Edit, stringResource(R.string.local_rename), onClick = { menu = false; renaming = true })
         ImmersiveSheetRow(Icons.Rounded.Image, stringResource(R.string.local_change_cover), onClick = { menu = false; pickCover() })
         if (playlist.cover.isNotBlank()) ImmersiveSheetRow(Icons.Rounded.HideImage, stringResource(R.string.local_remove_cover), onClick = {

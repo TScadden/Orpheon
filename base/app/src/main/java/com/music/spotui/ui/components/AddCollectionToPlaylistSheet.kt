@@ -81,7 +81,8 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
     val shown = remember(playlists, phoneLists, query) {
         playlists.orEmpty().filter { "spotify:playlist:${it.id}" != sourceUri && matchesFind(query, it.name) } +
             phoneLists.filter { matchesFind(query, it.name) &&
-                !(it.source == com.music.spotui.data.api.PlaylistSource.IMPORTED && sourceUri == "scadify:imported:${it.id}") }
+                !(it.source == com.music.spotui.data.api.PlaylistSource.IMPORTED && sourceUri == "scadify:imported:${it.id}") &&
+                !(it.source == com.music.spotui.data.api.PlaylistSource.LOCAL && sourceUri == "scadify:local:${it.id}") }
     }
 
     fun say(text: String) = Handler(Looper.getMainLooper()).post { Toast.makeText(context, text, Toast.LENGTH_SHORT).show() }
@@ -94,13 +95,56 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
         }
     }
 
+    /** The source's songs as models, read from its page: an album's or playlist's tracks. */
+    suspend fun sourceSongs(uri: String): List<com.music.spotui.data.entity.SongsModel>? {
+        if (uri == "scadify:liked") return com.music.spotui.di.Graph.api.allLikedSongs()
+        val page = when {
+            uri.startsWith("spotify:album:") -> com.music.spotui.di.Graph.api.getAlbumPage(uri.substringAfterLast(':'))
+            uri.startsWith("spotify:playlist:") -> com.music.spotui.di.Graph.api.getPlaylistPage(uri.substringAfterLast(':'))
+            uri.startsWith("scadify:imported:") -> com.music.spotui.di.Graph.api.getImportedPlaylistPage(uri.removePrefix("scadify:imported:"))
+            else -> return null
+        }
+        return page.toList().mapNotNull { (it as? com.music.spotui.data.api.Response.Success)?.data }.lastOrNull()?.tracks
+    }
+
+    /** The source's songs as phone files: a local playlist's own items (v51). */
+    fun sourceTracks(uri: String): List<com.music.spotui.data.local.LocalTrack>? =
+        if (uri.startsWith("scadify:local:")) {
+            com.music.spotui.data.local.LocalPlaylists.playlists[uri.removePrefix("scadify:local:")]
+                ?.items?.map { it.toTrack() }
+        } else null
+
+    /** The source's songs as imported rows: an imported source keeps its own rows whole. */
+    suspend fun sourceRows(uri: String): List<com.music.spotui.data.local.ImportedSong>? =
+        if (uri.startsWith("scadify:imported:")) {
+            com.music.spotui.data.local.ImportedPlaylists.get(uri.removePrefix("scadify:imported:"))?.items
+        } else sourceSongs(uri)?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
+
     /** Liked Songs as the target: every song not liked yet is liked; nothing to ask, a song is liked once. */
     fun pickLiked() {
         if (reading) return
         reading = true
         val likedName = context.getString(R.string.lbl_liked_songs)
         scope.launch {
-            val plan = runCatching { PlaylistMerge.likePlan(MyspotiRuntime.api, sourceUri) }.getOrNull()
+            val plan = runCatching {
+                if (sourceUri.startsWith("spotify:")) PlaylistMerge.likePlan(MyspotiRuntime.api, sourceUri)
+                else {
+                    // A phone-side source: its songs are liked by their Spotify ids,
+                    // the only identity a like can hold — an imported list's models
+                    // carry them, a local list's catalog rows carry them in their
+                    // stream addresses (its plain files have none to like by).
+                    val ids = sourceSongs(sourceUri)?.map { it.spotifyTrackId }
+                        ?: sourceTracks(sourceUri)?.map { track ->
+                            track.uri.toString().removePrefix("myspoti-ext://track/")
+                                .takeIf { it != track.uri.toString() }
+                                ?.substringBefore('?')?.substringBefore('/').orEmpty()
+                        }
+                    ids?.let { list ->
+                        val uris = list.filter { it.isNotBlank() }.map { "spotify:track:$it" }.distinct()
+                        PlaylistMerge.likePlan(uris) { MyspotiRuntime.api.library.contains(it) }
+                    }
+                }
+            }.getOrNull()
             reading = false
             onDismiss()
             when {
@@ -114,32 +158,29 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
         }
     }
 
-    /** The source's songs as models, read from its page: an album's or playlist's tracks. */
-    suspend fun sourceSongs(uri: String): List<com.music.spotui.data.entity.SongsModel>? {
-        val page = when {
-            uri.startsWith("spotify:album:") -> com.music.spotui.di.Graph.api.getAlbumPage(uri.substringAfterLast(':'))
-            uri.startsWith("spotify:playlist:") -> com.music.spotui.di.Graph.api.getPlaylistPage(uri.substringAfterLast(':'))
-            uri.startsWith("scadify:imported:") -> com.music.spotui.di.Graph.api.getImportedPlaylistPage(uri.removePrefix("scadify:imported:"))
-            else -> return null
-        }
-        return page.toList().mapNotNull { (it as? com.music.spotui.data.api.Response.Success)?.data }.lastOrNull()?.tracks
-    }
-
-    /** The source's songs as imported rows: an imported source keeps its own rows whole. */
-    suspend fun sourceRows(uri: String): List<com.music.spotui.data.local.ImportedSong>? =
-        if (uri.startsWith("scadify:imported:")) {
-            com.music.spotui.data.local.ImportedPlaylists.get(uri.removePrefix("scadify:imported:"))?.items
-        } else sourceSongs(uri)?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
-
-    /** A phone-side target (imported or local): the add is the store's, the counts said plainly. */
+    /**
+     * A phone-side target (imported or local): the add is the store's, through
+     * its own add path for the source's kind (a local list's files stay files,
+     * an imported list's rows stay rows, Liked Songs and account lists arrive
+     * as models), and the counts are said plainly — how many went in, and how
+     * many were already there, both when both happened (v51).
+     */
     fun pickPhone(target: EditablePlaylist) {
         reading = true
         scope.launch {
             val result = runCatching {
                 if (target.source == com.music.spotui.data.api.PlaylistSource.IMPORTED) {
-                    sourceRows(sourceUri)?.let { com.music.spotui.data.local.ImportedPlaylists.addAll(target.id, it) }
+                    val rows = when {
+                        sourceUri.startsWith("scadify:imported:") -> sourceRows(sourceUri)
+                        sourceUri.startsWith("scadify:local:") -> sourceTracks(sourceUri)
+                            ?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
+                        else -> sourceSongs(sourceUri)?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
+                    }
+                    rows?.let { com.music.spotui.data.local.ImportedPlaylists.addAll(target.id, it) }
                 } else {
-                    sourceSongs(sourceUri)?.let { com.music.spotui.data.local.LocalPlaylists.addAllSongs(target.id, it) }
+                    val tracks = sourceTracks(sourceUri)
+                    if (tracks != null) com.music.spotui.data.local.LocalPlaylists.addAll(target.id, tracks)
+                    else sourceSongs(sourceUri)?.let { com.music.spotui.data.local.LocalPlaylists.addAllSongs(target.id, it) }
                 }
             }.getOrNull()
             reading = false
@@ -148,6 +189,7 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
                 result == null -> say(context.getString(R.string.playlist_change_refused))
                 result.added == 0 && result.skipped == 0 -> say(context.getString(R.string.add_collection_nothing))
                 result.added == 0 -> say(context.getString(R.string.duplicate_text_all, target.name))
+                result.skipped > 0 -> say(context.getString(R.string.local_added_count_skipped, result.added, target.name, result.skipped))
                 else -> say(context.getString(R.string.add_collection_done, result.added, target.name))
             }
         }
@@ -158,7 +200,27 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
         if (target.source != com.music.spotui.data.api.PlaylistSource.ACCOUNT) { pickPhone(target); return }
         reading = true
         scope.launch {
-            val plan = runCatching { PlaylistMerge.plan(MyspotiRuntime.api, "spotify:playlist:${target.id}", sourceUri) }.getOrNull()
+            val plan = runCatching {
+                when {
+                    sourceUri.startsWith("spotify:") ->
+                        PlaylistMerge.plan(MyspotiRuntime.api, "spotify:playlist:${target.id}", sourceUri)
+                    // Phone files cannot be added to an account playlist by uri:
+                    // there is honestly nothing to add.
+                    sourceUri.startsWith("scadify:local:") -> MergePlan(emptyList(), emptyList())
+                    else -> sourceSongs(sourceUri)?.let { songs ->
+                        // An imported list or Liked Songs into an account playlist:
+                        // the merge planned from the songs' own Spotify uris.
+                        val incoming = PlaylistMerge.addable(
+                            songs.filter { it.spotifyTrackId.isNotBlank() }
+                                .map { "spotify:track:${it.spotifyTrackId}" }.distinct(),
+                        )
+                        val existing = PlaylistMerge.readAll { o ->
+                            MyspotiRuntime.api.playlists.tracks("spotify:playlist:${target.id}", o, 100)
+                        }
+                        PlaylistMerge.plan(existing, incoming)
+                    }
+                }
+            }.getOrNull()
             reading = false
             when {
                 plan == null -> { say(context.getString(R.string.playlist_change_refused)); onDismiss() }
@@ -182,8 +244,9 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
             )
             val list = playlists
             // Liked Songs first, as in the song's "Saved in" sheet (asked for: a whole playlist liked at once).
+            // Never when Liked Songs is the source itself.
             val likedName = stringResource(R.string.lbl_liked_songs)
-            if (!reading && matchesFind(query, likedName)) LikedPickRow(likedName) { pickLiked() }
+            if (!reading && sourceUri != "scadify:liked" && matchesFind(query, likedName)) LikedPickRow(likedName) { pickLiked() }
             when {
                 list == null || reading -> Text(
                     stringResource(if (reading) R.string.add_collection_reading else R.string.loading_playlists),
@@ -229,7 +292,11 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
 @Composable
 fun AlbumOptionsSheet(albumUri: String, name: String, known: com.music.spotui.data.entity.ContextPageModel? = null, onDismiss: () -> Unit) {
     var adding by remember { mutableStateOf(false) }
-    if (adding) { AddCollectionToPlaylistSheet(albumUri, name, onDismiss); return }
+    if (adding) {
+        // Liked Songs copies under its own source name, not its collection uri.
+        AddCollectionToPlaylistSheet(if (albumUri == "spotify:collection:tracks") "scadify:liked" else albumUri, name, onDismiss)
+        return
+    }
     val linkContext = LocalContext.current
     com.music.spotui.ui.components.LookSheet(onDismissRequest = onDismiss, containerColor = tone(0xFF282828)) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
@@ -238,6 +305,8 @@ fun AlbumOptionsSheet(albumUri: String, name: String, known: com.music.spotui.da
             QueueListRows(albumUri, known, onDismiss)
             // Liked Songs has no playlist to copy from: only the albums.
             if (albumUri.startsWith("spotify:album:")) OptionRow(Icons.Outlined.AddCircleOutline, stringResource(R.string.lbl_add_to_playlist)) { adding = true }
+            // Liked Songs itself is a source too (v51): all of it into another playlist.
+            if (albumUri == "spotify:collection:tracks") OptionRow(Icons.Outlined.AddCircleOutline, stringResource(R.string.add_all_songs_to)) { adding = true }
             if (albumUri.startsWith("spotify:album:")) OptionRow(Icons.Outlined.QrCode2, stringResource(R.string.lbl_share)) {
                 ShareItem.show(ShareTarget(albumUri, name, known?.ownerName.orEmpty(), known?.coverUri.orEmpty())); onDismiss()
             }

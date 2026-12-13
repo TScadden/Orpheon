@@ -1189,6 +1189,21 @@ class Api constructor(
     }
 
     /**
+     * Every Liked Song, read to the end, as the Liked page shows them — the
+     * account's list with this phone's own likes on top, cut by the explicit
+     * filter exactly as the page cuts it. The "Add all songs to…" source for
+     * Liked Songs (v51): the copy takes what the user sees in the list.
+     * Without an account only this phone's likes exist, and those are it.
+     */
+    suspend fun allLikedSongs(): List<SongsModel> {
+        val account = if (ready()) runCatching { allLiked {} }.getOrDefault(emptyList()) else emptyList()
+        val all = withLocalLiked(account)
+        return com.music.spotui.data.preferences.ExplicitFilter.visible(
+            all, com.music.spotui.data.preferences.ExplicitPref.allowed,
+        )
+    }
+
+    /**
      * An album as a page: the copy on storage (opened before) at once, then the album and its
      * songs from Spotify, and the artist's avatar a moment after in a second emit. Without
      * [stored] the copy on storage is left out (a sync that must see the album as it is now).

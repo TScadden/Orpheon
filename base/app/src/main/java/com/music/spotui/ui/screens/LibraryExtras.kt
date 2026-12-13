@@ -5,6 +5,7 @@ import com.music.spotui.ui.theme.tone
 import com.music.spotui.ui.theme.AppText
 import com.music.spotui.ui.theme.AppMuted
 
+import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.DriveFileMove
@@ -481,6 +482,115 @@ private fun AmazonImportDialog(
         },
         dismissButton = {
             if (!failed) TextButton(onClick = onCancel) { Text(stringResource(R.string.lbl_cancel), color = AppText) }
+        },
+    )
+}
+
+/**
+ * "Sync with source" for an imported playlist (v51): the source is re-read
+ * through the very reader its import used — Spotify's merged read in the
+ * background, Amazon's page in a window the user watches, exactly as its
+ * import read it — and the songs the phone does not hold yet are appended
+ * (see PlaylistSync). The stored list is never replaced, shrunk or
+ * reordered; the ending says how many songs were new, or that none were.
+ */
+@Composable
+fun ImportedSyncDialog(
+    playlist: com.music.spotui.data.local.ImportedPlaylist,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val source = remember(playlist.id) { com.music.spotui.data.api.PlaylistSync.sourceOf(playlist) }
+    var result by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var amazon by remember { mutableStateOf<com.music.spotui.data.api.AmazonReadSession?>(null) }
+
+    fun finishWith(added: Int) {
+        result = if (added == 0) context.getString(R.string.sync_up_to_date)
+        else context.resources.getQuantityString(R.plurals.sync_new_songs, added, added)
+    }
+
+    LaunchedEffect(source) {
+        when (val s = source) {
+            is com.music.spotui.data.api.SyncSource.Spotify -> scope.launch {
+                runCatching { com.music.spotui.data.api.PlaylistSync.syncSpotify(playlist) }
+                    .onSuccess { finishWith(it.added) }
+                    .onFailure { failed = true }
+            }
+            is com.music.spotui.data.api.SyncSource.Amazon ->
+                amazon = com.music.spotui.data.api.AmazonReadSession(context, s.url)
+            null -> failed = true
+        }
+    }
+    amazon?.let { session ->
+        androidx.compose.runtime.DisposableEffect(session) { onDispose { session.destroy() } }
+        LaunchedEffect(session) { session.run() }
+        LaunchedEffect(session.phase) {
+            if (session.phase == com.music.spotui.data.api.AmazonReadSession.Phase.DONE) {
+                session.imported?.let { read ->
+                    scope.launch {
+                        runCatching { com.music.spotui.data.api.PlaylistSync.mergeFresh(playlist, read.songs) }
+                            .onSuccess { finishWith(it.added) }
+                            .onFailure { failed = true }
+                    }
+                }
+            }
+        }
+    }
+    val session = amazon
+    val amazonFailed = session?.phase == com.music.spotui.data.api.AmazonReadSession.Phase.FAILED
+    val needsUser = session?.phase == com.music.spotui.data.api.AmazonReadSession.Phase.NEEDS_USER
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SheetColor,
+        title = { Text(stringResource(R.string.sync_title), color = AppText) },
+        text = {
+            when {
+                result != null -> Text(result!!, color = AppText, fontSize = 15.sp)
+                failed -> Text(stringResource(R.string.sync_failed), color = AppText, fontSize = 15.sp)
+                amazonFailed -> Column {
+                    session?.failureReadout?.let { readout ->
+                        SelectionContainer {
+                            Text(
+                                readout.text(),
+                                color = AppText, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)
+                                    .verticalScroll(rememberScrollState()),
+                            )
+                        }
+                    }
+                }
+                session != null -> Column {
+                    Text(amazonStatusText(session), color = AppMuted, fontSize = 14.sp)
+                    Box(
+                        Modifier.fillMaxWidth().padding(top = 12.dp)
+                            .height(420.dp)
+                            .clipToBounds(),
+                    ) {
+                        androidx.compose.ui.viewinterop.AndroidView(
+                            factory = { session.webView },
+                            modifier = Modifier.fillMaxWidth().height(440.dp),
+                        )
+                    }
+                }
+                else -> Text(stringResource(R.string.sync_reading), color = AppMuted, fontSize = 14.sp)
+            }
+        },
+        confirmButton = {
+            when {
+                result != null || failed || amazonFailed -> TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.lbl_close), color = Green)
+                }
+                needsUser -> TextButton(onClick = { session?.userContinue() }) {
+                    Text(stringResource(R.string.import_amazon_continue), color = Green)
+                }
+            }
+        },
+        dismissButton = {
+            if (result == null && !failed && !amazonFailed) TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.lbl_cancel), color = AppText)
+            }
         },
     )
 }
@@ -1541,6 +1651,7 @@ fun LocalPlaylistScreen(navController: NavController, id: String) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
+    var addingAll by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<Set<String>>(emptySet()) }
     var addingSelected by remember { mutableStateOf(false) }
     val pickCover = com.music.spotui.ui.components.rememberPlaylistCoverPicker { uri ->
@@ -1560,8 +1671,12 @@ fun LocalPlaylistScreen(navController: NavController, id: String) {
         tracks = playlist.items.filter { it.key in selection }.map { it.toTrack() },
         onDismiss = { addingSelected = false; selection = emptySet() },
     )
+    if (addingAll) com.music.spotui.ui.components.AddCollectionToPlaylistSheet(
+        sourceUri = "scadify:local:$id", title = stringResource(R.string.add_all_songs_to),
+    ) { addingAll = false }
     if (menu) com.music.spotui.ui.components.LookSheet(onDismissRequest = { menu = false }, containerColor = SheetColor) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
+            SheetRow(Icons.Outlined.AddCircleOutline, stringResource(R.string.add_all_songs_to)) { menu = false; addingAll = true }
             SheetRow(Icons.Outlined.Edit, stringResource(R.string.local_rename)) { menu = false; renaming = true }
             SheetRow(Icons.Outlined.Image, stringResource(R.string.local_change_cover)) { menu = false; pickCover() }
             if (playlist.cover.isNotBlank()) SheetRow(Icons.Outlined.HideImage, stringResource(R.string.local_remove_cover)) {
