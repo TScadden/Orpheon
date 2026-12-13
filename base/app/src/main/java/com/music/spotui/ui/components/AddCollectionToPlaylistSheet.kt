@@ -95,6 +95,31 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
         }
     }
 
+    /** The source's songs as models, read from its page: an album's or playlist's tracks. */
+    suspend fun sourceSongs(uri: String): List<com.music.spotui.data.entity.SongsModel>? {
+        if (uri == "scadify:liked") return com.music.spotui.di.Graph.api.allLikedSongs()
+        val page = when {
+            uri.startsWith("spotify:album:") -> com.music.spotui.di.Graph.api.getAlbumPage(uri.substringAfterLast(':'))
+            uri.startsWith("spotify:playlist:") -> com.music.spotui.di.Graph.api.getPlaylistPage(uri.substringAfterLast(':'))
+            uri.startsWith("scadify:imported:") -> com.music.spotui.di.Graph.api.getImportedPlaylistPage(uri.removePrefix("scadify:imported:"))
+            else -> return null
+        }
+        return page.toList().mapNotNull { (it as? com.music.spotui.data.api.Response.Success)?.data }.lastOrNull()?.tracks
+    }
+
+    /** The source's songs as phone files: a local playlist's own items (v51). */
+    fun sourceTracks(uri: String): List<com.music.spotui.data.local.LocalTrack>? =
+        if (uri.startsWith("scadify:local:")) {
+            com.music.spotui.data.local.LocalPlaylists.playlists[uri.removePrefix("scadify:local:")]
+                ?.items?.map { it.toTrack() }
+        } else null
+
+    /** The source's songs as imported rows: an imported source keeps its own rows whole. */
+    suspend fun sourceRows(uri: String): List<com.music.spotui.data.local.ImportedSong>? =
+        if (uri.startsWith("scadify:imported:")) {
+            com.music.spotui.data.local.ImportedPlaylists.get(uri.removePrefix("scadify:imported:"))?.items
+        } else sourceSongs(uri)?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
+
     /** Liked Songs as the target: every song not liked yet is liked; nothing to ask, a song is liked once. */
     fun pickLiked() {
         if (reading) return
@@ -132,31 +157,6 @@ fun AddCollectionToPlaylistSheet(sourceUri: String, title: String, onDismiss: ()
             }
         }
     }
-
-    /** The source's songs as models, read from its page: an album's or playlist's tracks. */
-    suspend fun sourceSongs(uri: String): List<com.music.spotui.data.entity.SongsModel>? {
-        if (uri == "scadify:liked") return com.music.spotui.di.Graph.api.allLikedSongs()
-        val page = when {
-            uri.startsWith("spotify:album:") -> com.music.spotui.di.Graph.api.getAlbumPage(uri.substringAfterLast(':'))
-            uri.startsWith("spotify:playlist:") -> com.music.spotui.di.Graph.api.getPlaylistPage(uri.substringAfterLast(':'))
-            uri.startsWith("scadify:imported:") -> com.music.spotui.di.Graph.api.getImportedPlaylistPage(uri.removePrefix("scadify:imported:"))
-            else -> return null
-        }
-        return page.toList().mapNotNull { (it as? com.music.spotui.data.api.Response.Success)?.data }.lastOrNull()?.tracks
-    }
-
-    /** The source's songs as phone files: a local playlist's own items (v51). */
-    fun sourceTracks(uri: String): List<com.music.spotui.data.local.LocalTrack>? =
-        if (uri.startsWith("scadify:local:")) {
-            com.music.spotui.data.local.LocalPlaylists.playlists[uri.removePrefix("scadify:local:")]
-                ?.items?.map { it.toTrack() }
-        } else null
-
-    /** The source's songs as imported rows: an imported source keeps its own rows whole. */
-    suspend fun sourceRows(uri: String): List<com.music.spotui.data.local.ImportedSong>? =
-        if (uri.startsWith("scadify:imported:")) {
-            com.music.spotui.data.local.ImportedPlaylists.get(uri.removePrefix("scadify:imported:"))?.items
-        } else sourceSongs(uri)?.map { com.music.spotui.data.local.ImportedPlaylists.rowOf(it) }
 
     /**
      * A phone-side target (imported or local): the add is the store's, through

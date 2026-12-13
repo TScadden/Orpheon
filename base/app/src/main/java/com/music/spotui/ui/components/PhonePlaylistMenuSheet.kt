@@ -65,6 +65,7 @@ fun phonePlaylistMenuItems(isImported: Boolean, canSync: Boolean): List<PhonePla
  * touched. [onSync] hands the sync to the host (its dialog reads a web page
  * for an Amazon source); [onDeleted] lets a page host leave after a delete.
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun PhonePlaylistMenuSheet(
     source: PlaylistSource,
