@@ -13,6 +13,7 @@ import com.music.spotui.ui.components.pressable
 import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -381,7 +382,8 @@ fun LibraryScreen(navController: NavController) {
                 val chipRetry: (() -> Unit)? = if (podcasts && showsLoad is Response.Error) { { libraryViewModel.loadFollowedShows() } } else null
                 if (podcasts && showsLoad is Response.Loading) LibrarySkeleton(PaddingValues(0.dp))
                 else if (gridView) LibraryGridScreen(PaddingValues(0.dp), filteredEntries, filteredArtists, navController,
-                    reorderLevel = if (movable) LibraryOrder.ROOT else null, pinned = rootPinned, note = chipNote, onRetry = chipRetry)
+                    reorderLevel = if (movable) LibraryOrder.ROOT else null, pinned = rootPinned, note = chipNote, onRetry = chipRetry,
+                    onChanged = { libraryViewModel.load() })
                 else SumUpLibraryScreen(PaddingValues(0.dp), filteredEntries, filteredArtists, navController,
                     reorderLevel = if (movable) LibraryOrder.ROOT else null, pinned = rootPinned,
                     onChanged = { libraryViewModel.load() }, note = chipNote, onRetry = chipRetry)
@@ -457,6 +459,22 @@ fun SumUpLibraryScreen(
 ) {
     var itemMenu by remember { mutableStateOf<LibraryEntry?>(null) }
     itemMenu?.let { LibraryItemSheet(it, onDismiss = { itemMenu = null }, onChanged = onChanged) }
+    // A long press on one of this phone's playlists opens its menu (v51).
+    var phoneMenu by remember { mutableStateOf<LibraryEntry?>(null) }
+    var syncTarget by remember { mutableStateOf<com.music.spotui.data.local.ImportedPlaylist?>(null) }
+    phoneMenu?.let { entry ->
+        val imported = entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
+        com.music.spotui.ui.components.PhonePlaylistMenuSheet(
+            source = if (imported) com.music.spotui.data.api.PlaylistSource.IMPORTED else com.music.spotui.data.api.PlaylistSource.LOCAL,
+            id = entry.spotifyId.substringAfter(':'),
+            name = entry.name,
+            onOpen = { openLibraryEntry(entry, navController) },
+            onSync = { syncTarget = com.music.spotui.data.local.ImportedPlaylists.playlists[entry.spotifyId.substringAfter(':')] },
+            onDeleted = onChanged,
+            onDismiss = { phoneMenu = null },
+        )
+    }
+    syncTarget?.let { playlist -> ImportedSyncDialog(playlist, onDismiss = { syncTarget = null; onChanged() }) }
     if (entries.isEmpty() && followedArtists.isEmpty() && note == null) {
         Box(modifier = Modifier.padding(20.dp, 40.dp)) { Snackbar(showMessage = stringResource(R.string.library_empty)) }
         return
@@ -549,6 +567,10 @@ fun SumUpLibraryScreen(
             val dragged = dragKey == key
             val movable = reorderLevel != null && index >= pinned
             val hasMenu = entry.uri.isNotBlank() && !LibraryEdits.isPending(entry.spotifyId)
+            // One of this phone's playlists: a long press opens its menu (v51), so
+            // these rows give up starting a drag — every other row keeps it.
+            val phoneList = entry.spotifyId.startsWith(LOCAL_PLAYLIST_PREFIX) ||
+                entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
             Row(
                 horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically,
@@ -565,9 +587,15 @@ fun SumUpLibraryScreen(
                         if (dragged) { scaleX = 1.03f; scaleY = 1.03f }
                     }
                     .background(if (dragged) tone(0xFF2A2A2A) else Color.Transparent, RoundedCornerShape(8.dp))
-                    .pressable(0.96f, onPressHint = { prefetchLibraryEntry(entry) }) { openLibraryEntry(entry, navController) }
+                    .then(if (phoneList) Modifier.combinedClickable(
+                        onClick = { openLibraryEntry(entry, navController) },
+                        onLongClick = {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            phoneMenu = entry
+                        },
+                    ) else Modifier.pressable(0.96f, onPressHint = { prefetchLibraryEntry(entry) }) { openLibraryEntry(entry, navController) })
                     // Inside the clickable, so a long press that ends without moving opens nothing.
-                    .then(if (!movable) Modifier else Modifier.pointerInput(key) {
+                    .then(if (!movable || phoneList) Modifier else Modifier.pointerInput(key) {
                         try { detectDragGesturesAfterLongPress(
                             onDragStart = {
                                 haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
@@ -710,7 +738,25 @@ fun LibraryGridScreen(
     /** As in [SumUpLibraryScreen]. */
     note: String? = null,
     onRetry: (() -> Unit)? = null,
+    /** As in [SumUpLibraryScreen]: a phone playlist was deleted or synced, reload. */
+    onChanged: () -> Unit = {},
 ) {
+    // A long press on one of this phone's playlists opens its menu (v51).
+    var phoneMenu by remember { mutableStateOf<LibraryEntry?>(null) }
+    var syncTarget by remember { mutableStateOf<com.music.spotui.data.local.ImportedPlaylist?>(null) }
+    phoneMenu?.let { entry ->
+        val imported = entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
+        com.music.spotui.ui.components.PhonePlaylistMenuSheet(
+            source = if (imported) com.music.spotui.data.api.PlaylistSource.IMPORTED else com.music.spotui.data.api.PlaylistSource.LOCAL,
+            id = entry.spotifyId.substringAfter(':'),
+            name = entry.name,
+            onOpen = { openLibraryEntry(entry, navController) },
+            onSync = { syncTarget = com.music.spotui.data.local.ImportedPlaylists.playlists[entry.spotifyId.substringAfter(':')] },
+            onDeleted = onChanged,
+            onDismiss = { phoneMenu = null },
+        )
+    }
+    syncTarget?.let { playlist -> ImportedSyncDialog(playlist, onDismiss = { syncTarget = null; onChanged() }) }
     if (entries.isEmpty() && followedArtists.isEmpty() && note == null) {
         Box(modifier = Modifier.padding(20.dp, 40.dp)) { Snackbar(showMessage = stringResource(R.string.library_empty)) }
         return
@@ -803,6 +849,10 @@ fun LibraryGridScreen(
             val key = LibraryOrder.key(entry)
             val dragged = dragKey == key
             val movable = reorderLevel != null && index >= pinned
+            // One of this phone's playlists: a long press opens its menu (v51), so
+            // these tiles give up starting a drag — every other tile keeps it.
+            val phoneList = entry.spotifyId.startsWith(LOCAL_PLAYLIST_PREFIX) ||
+                entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
             Column(
                 modifier = Modifier
                     // Same modifier chain while dragging (see the list view).
@@ -816,8 +866,14 @@ fun LibraryGridScreen(
                         translationY = if (dragged) dragOffset.y else 0f
                         if (dragged) { scaleX = 1.06f; scaleY = 1.06f }
                     }
-                    .pressable(0.96f, onPressHint = { prefetchLibraryEntry(entry) }) { openLibraryEntry(entry, navController) }
-                    .then(if (!movable) Modifier else Modifier.pointerInput(key) {
+                    .then(if (phoneList) Modifier.combinedClickable(
+                        onClick = { openLibraryEntry(entry, navController) },
+                        onLongClick = {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            phoneMenu = entry
+                        },
+                    ) else Modifier.pressable(0.96f, onPressHint = { prefetchLibraryEntry(entry) }) { openLibraryEntry(entry, navController) })
+                    .then(if (!movable || phoneList) Modifier else Modifier.pointerInput(key) {
                         try { detectDragGesturesAfterLongPress(
                             onDragStart = {
                                 haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)

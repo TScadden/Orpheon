@@ -193,6 +193,24 @@ fun ImmersiveLibraryScreen(navController: NavController) {
     if (creating) LibraryCreateSheet(navController, onDismiss = { creating = false }, onLibraryChanged = { vm.load() })
     if (sorting) ImmersiveLibrarySortSheet(onDismiss = { sorting = false })
     itemMenu?.let { LibraryItemSheet(it, onDismiss = { itemMenu = null }, onChanged = { vm.load() }) }
+    // A long press on one of this phone's playlists opens its menu (v51).
+    var phoneMenu by remember { mutableStateOf<LibraryEntry?>(null) }
+    var syncTarget by remember { mutableStateOf<com.music.spotui.data.local.ImportedPlaylist?>(null) }
+    phoneMenu?.let { entry ->
+        val imported = entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
+        com.music.spotui.ui.components.PhonePlaylistMenuSheet(
+            source = if (imported) com.music.spotui.data.api.PlaylistSource.IMPORTED else com.music.spotui.data.api.PlaylistSource.LOCAL,
+            id = entry.spotifyId.substringAfter(':'),
+            name = entry.name,
+            onOpen = { openLibraryEntry(entry, navController) },
+            onSync = { syncTarget = com.music.spotui.data.local.ImportedPlaylists.playlists[entry.spotifyId.substringAfter(':')] },
+            onDeleted = { vm.load() },
+            onDismiss = { phoneMenu = null },
+        )
+    }
+    syncTarget?.let { playlist ->
+        com.music.spotui.ui.screens.ImportedSyncDialog(playlist, onDismiss = { syncTarget = null; vm.load() })
+    }
 
     val loading = entries is Response.Loading
     val (allEntries, pinned) = libraryEntries(entries)
@@ -260,6 +278,7 @@ fun ImmersiveLibraryScreen(navController: NavController) {
                 navController = navController,
                 reorderLevel = reorderLevel,
                 pinned = pinned,
+                onPhoneMenu = { phoneMenu = it },
                 emptyText = chipEmpty,
                 errorText = chipError,
             )
@@ -276,6 +295,7 @@ fun ImmersiveLibraryScreen(navController: NavController) {
                 reorderLevel = reorderLevel,
                 pinned = pinned,
                 onMenu = { itemMenu = it },
+                onPhoneMenu = { phoneMenu = it },
                 emptyText = chipEmpty,
                 errorText = chipError,
             )
@@ -530,6 +550,8 @@ internal fun LibraryList(
     reorderLevel: String?,
     pinned: Int,
     onMenu: (LibraryEntry) -> Unit,
+    /** A long press on one of this phone's playlists (v51): its menu opens. */
+    onPhoneMenu: (LibraryEntry) -> Unit = {},
     emptyText: String? = null,
     errorText: String? = null,
 ) {
@@ -616,6 +638,10 @@ internal fun LibraryList(
                 val key = LibraryOrder.key(entry)
                 val dragged = dragKey == key
                 val movable = reorderLevel != null && index >= pinned
+                // One of this phone's playlists: the long press opens its menu (v51),
+                // so these rows give up starting a drag — every other row keeps it.
+                val phoneList = entry.spotifyId.startsWith(LOCAL_PLAYLIST_PREFIX) ||
+                    entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
                 LibraryEntryRow(
                     entry = entry,
                     onMenu = { onMenu(entry) },
@@ -636,10 +662,14 @@ internal fun LibraryList(
                         }
                         .background(if (dragged) Immersive.Raised else androidx.compose.ui.graphics.Color.Transparent, Immersive.CoverMedium)
                         .pressHint { prefetchLibraryEntry(entry) }
-                        .immersiveClickable(onClick = { openLibraryEntry(entry, navController) }, pressedScale = 0.98f)
+                        .immersiveClickable(
+                            onClick = { openLibraryEntry(entry, navController) },
+                            onLongClick = if (phoneList) ({ onPhoneMenu(entry) }) else null,
+                            pressedScale = 0.98f,
+                        )
                         // Inside the clickable, so a long press that ends without moving opens nothing.
                         .then(
-                            if (!movable) Modifier else Modifier.pointerInput(key) {
+                            if (!movable || phoneList) Modifier else Modifier.pointerInput(key) {
                                 try {
                                     detectDragGesturesAfterLongPress(
                                         onDragStart = {
@@ -746,6 +776,8 @@ private fun LibraryGrid(
     navController: NavController,
     reorderLevel: String?,
     pinned: Int,
+    /** A long press on one of this phone's playlists (v51): its menu opens. */
+    onPhoneMenu: (LibraryEntry) -> Unit = {},
     emptyText: String? = null,
     errorText: String? = null,
 ) {
@@ -836,6 +868,10 @@ private fun LibraryGrid(
             val key = LibraryOrder.key(entry)
             val dragged = dragKey == key
             val movable = reorderLevel != null && index >= pinned
+            // One of this phone's playlists: the long press opens its menu (v51),
+            // so these tiles give up starting a drag — every other tile keeps it.
+            val phoneList = entry.spotifyId.startsWith(LOCAL_PLAYLIST_PREFIX) ||
+                entry.spotifyId.startsWith(IMPORTED_PLAYLIST_PREFIX)
             val shape = Immersive.CoverMedium
             Column(
                 modifier = Modifier
@@ -854,9 +890,12 @@ private fun LibraryGrid(
                         if (dragged) { scaleX = 1.06f; scaleY = 1.06f }
                     }
                     .pressHint { prefetchLibraryEntry(entry) }
-                    .immersiveClickable(onClick = { openLibraryEntry(entry, navController) })
+                    .immersiveClickable(
+                        onClick = { openLibraryEntry(entry, navController) },
+                        onLongClick = if (phoneList) ({ onPhoneMenu(entry) }) else null,
+                    )
                     .then(
-                        if (!movable) Modifier else Modifier.pointerInput(key) {
+                        if (!movable || phoneList) Modifier else Modifier.pointerInput(key) {
                             try {
                                 detectDragGesturesAfterLongPress(
                                     onDragStart = {

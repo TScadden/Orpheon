@@ -272,6 +272,8 @@ private fun ImmersiveContextContent(navController: NavController, vm: ContextVie
     var playlistMenu by remember { mutableStateOf(false) }
     var importedMenu by remember { mutableStateOf(false) }
     var importedRenaming by remember { mutableStateOf(false) }
+    var importedAdding by remember { mutableStateOf(false) }
+    var importedSyncing by remember { mutableStateOf(false) }
     var addingSongs by remember { mutableStateOf(false) }
     // A phone file added on this device, being renamed (its row's long press).
     var editingLocal by remember { mutableStateOf<com.music.spotui.data.local.LocalItem?>(null) }
@@ -378,7 +380,17 @@ private fun ImmersiveContextContent(navController: NavController, vm: ContextVie
             navController.navigateUp()
         },
         onDismiss = { importedMenu = false },
+        onAddAll = { importedMenu = false; importedAdding = true },
+        onSync = com.music.spotui.data.local.ImportedPlaylists.playlists[p.uri.substringAfterLast(':')]
+            ?.takeIf { com.music.spotui.data.api.PlaylistSync.sourceOf(it) != null }
+            ?.let { { importedMenu = false; importedSyncing = true } },
     )
+    if (importedAdding) com.music.spotui.ui.components.AddCollectionToPlaylistSheet(
+        sourceUri = p.uri, title = stringResource(R.string.add_all_songs_to),
+    ) { importedAdding = false }
+    if (importedSyncing) com.music.spotui.data.local.ImportedPlaylists.playlists[p.uri.substringAfterLast(':')]?.let { playlist ->
+        com.music.spotui.ui.screens.ImportedSyncDialog(playlist, onDismiss = { importedSyncing = false; vm.reload() })
+    }
     if (importedRenaming) com.music.spotui.ui.screens.NameDialog(stringResource(R.string.local_rename), p.name, stringResource(R.string.local_rename),
         onDismiss = { importedRenaming = false }) { newName ->
         importedRenaming = false
