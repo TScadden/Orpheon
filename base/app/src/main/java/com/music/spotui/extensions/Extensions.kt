@@ -979,6 +979,14 @@ object Extensions {
     /** No extension had [trackId] under a minute ago, when it was to start: it is not asked again. */
     fun missedLately(trackId: String): Boolean = misses.skips(trackId, ahead = false)
 
+    /**
+     * The remembered miss of [trackId] is forgotten: the ask that missed carried metadata the
+     * catalog has since contradicted (a wrong stated length, corrected after the refusal —
+     * see ExtensionAudio), so the re-ask at the corrected metadata is a different question
+     * and must not be skipped as a repeat of the old one.
+     */
+    fun forgetMiss(trackId: String) = misses.forget(trackId)
+
     private val isrcs = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** [track] with its ISRC from Spotify's catalogue when it lacks one (kept; at most 3 s to ask). */
