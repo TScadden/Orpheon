@@ -295,4 +295,85 @@ class CatalogCompletionTest {
         val out = CatalogCompletion.complete(listOf(stated), CatalogCompletion.Gatherer { listOf(hit(durationMs = 260_000)) }).single()
         assertEquals(stated, out)
     }
+
+    // ── The refusal's way back in (correctedDuration) ──
+    //
+    // Tyson's Home row, Dec 14, 2026: "Dracula (with JENNIE)" — Tame Impala, JENNIE —
+    // stated 220 s; the recording is 209 s (Deezer and MusicBrainz agree, ISRC
+    // USQX92600464; Spotify, Apple, Qobuz and Amazon all list 3:29–3:30). Every audio
+    // source refused it: they score their candidates against the stated length, and the
+    // true 209 s copy sits below the window a 220 s ask allows. The row read complete,
+    // so the completion pass never gathered for it and the outvote never ran.
+
+    private fun draculaRow(durationMs: Long = 220_000, isrc: String = "") = ImportedSong(
+        "deezer.3818963601", "deezer.3818963601", "Dracula (with JENNIE)", "Tame Impala, JENNIE",
+        "Dracula (with JENNIE)", durationMs, "https://img/dracula.jpg", isrc,
+    ).copy(explicit = app.myspoti.api.Explicitness.EXPLICIT)
+
+    /** What the chain gathers for it, as the providers state it (checked against their APIs). */
+    private fun draculaCandidates() = listOf(
+        // Deezer: the guest lives in the title, the artist field is the head alone.
+        CatalogCompletion.Candidate("Dracula (with JENNIE)", listOf("Tame Impala"), "Dracula (with JENNIE)",
+            "https://img/d.jpg", 209_000, "USQX92600464", catalogKey = "deezer.3818963601"),
+        // MusicBrainz: the plain title, both singers credited, the same ISRC.
+        CatalogCompletion.Candidate("Dracula", listOf("Tame Impala", "JENNIE"), "Dracula (with JENNIE)",
+            "", 209_000, "USQX92600464", catalogKey = "musicbrainz.rec"),
+        // The plain recording without JENNIE, 205 s: same stripped title, same head artist.
+        CatalogCompletion.Candidate("Dracula", listOf("Tame Impala"), "Deadbeat",
+            "https://img/p.jpg", 205_000, "USQX92504223", catalogKey = "deezer.3818963611"),
+        // Other versions of the title: their titles refuse them, whatever their lengths.
+        CatalogCompletion.Candidate("Dracula (with JENNIE) (Instrumental)", listOf("Tame Impala"), "Dracula (with JENNIE)",
+            "", 209_000, "USQX92602559"),
+        CatalogCompletion.Candidate("Dracula (with JENNIE) (Boys Noize Disko Version)", listOf("Tame Impala"),
+            "Dracula (with JENNIE) (Boys Noize Disko Version)", "", 241_000, "USQX92602951"),
+    )
+
+    @Test fun aCompleteRowWithAWrongLengthIsCorrectedByTheOutvote() = runBlocking {
+        // The seam: a row complete in every field the pass fills — ISRC, cover, album,
+        // judgement, identity — is never gathered for, so its wrong length stands forever.
+        val complete = draculaRow(isrc = "USQX92600464")
+        assertFalse(CatalogCompletion.thin(complete))
+        var asked = 0
+        val out = CatalogCompletion.complete(listOf(complete), CatalogCompletion.Gatherer { asked++; draculaCandidates() })
+        assertEquals(0, asked)
+        assertEquals(220_000L, out.single().durationMs)
+        // The refusal's door gathers whatever the row's completeness. For the Home row's
+        // own shape (no ISRC stated), Deezer + MusicBrainz agreeing on 209 s outvote the
+        // stated 220 s: no candidate corroborates it, 209 s falling more than the 5 s a
+        // candidate may fall short of the stated length.
+        val row = draculaRow()
+        val corrected = CatalogCompletion.correctedDuration(row, CatalogCompletion.Gatherer { draculaCandidates() })
+        assertEquals(209_000L, corrected)
+        // The minimal agreeing shape — the JENNIE recording and the plain one, whose
+        // lengths sit inside each other's tolerances — outvotes it the same way.
+        val minimal = draculaCandidates().filter { it.durationMs == 209_000L && it.isrc == "USQX92600464" }
+            .take(1) + draculaCandidates().filter { it.durationMs == 205_000L }
+        assertEquals(209_000L, CatalogCompletion.correctedDuration(row, CatalogCompletion.Gatherer { minimal }))
+    }
+
+    @Test fun aCorroboratedLengthIsNotCorrected() = runBlocking {
+        // The control: the same row stating the true 209 s. The catalog corroborates it,
+        // so there is nothing to correct and the song is re-asked at nothing.
+        val row = draculaRow(durationMs = 209_000)
+        assertNull(CatalogCompletion.correctedDuration(row, CatalogCompletion.Gatherer { draculaCandidates() }))
+    }
+
+    @Test fun aLoneContradictorDoesNotCorrect() = runBlocking {
+        // One strict hit against the stated length proves nothing on its own.
+        val row = draculaRow()
+        val lone = draculaCandidates().take(1)
+        assertNull(CatalogCompletion.correctedDuration(row, CatalogCompletion.Gatherer { lone }))
+    }
+
+    @Test fun anIsrcExactHitCorrectsAContradictedLength() = runBlocking {
+        // The row carries the recording's ISRC and a wrong length. The ISRC-exact hit is
+        // the recording itself; completion keeps the stated length (only blanks fill), so
+        // the door takes the hit's length itself.
+        val row = draculaRow(isrc = "USQX92600464")
+        val exact = draculaCandidates().take(1)
+        assertEquals(209_000L, CatalogCompletion.correctedDuration(row, CatalogCompletion.Gatherer { exact }))
+        // And a stated length the exact hit corroborates is left alone.
+        val trueRow = draculaRow(durationMs = 209_000, isrc = "USQX92600464")
+        assertNull(CatalogCompletion.correctedDuration(trueRow, CatalogCompletion.Gatherer { exact }))
+    }
 }

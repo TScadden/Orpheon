@@ -159,6 +159,18 @@ object ExtensionAudio {
     /** How long a song asked right after launch waits for the extensions to finish starting. */
     private const val START_WAIT_MS = 20_000L
 
+    /** How long the catalog may take to contradict a refused song's stated length (see [correctedLengthOf]). */
+    private const val CORRECTION_MS = 8_000L
+
+    /**
+     * How long a tap waits for its ask before the answer is taken late: the first ask, and —
+     * when every source refused — the catalog correction round and the re-ask at the
+     * corrected length. It was the pick wait alone ([Extensions.PICK_AUDIO_MS]) while a miss
+     * fell back to Spotify; with no account player a miss is a refusal, and a correction
+     * that lands after the refusal toast reads as broken, so the wait covers the round.
+     */
+    private const val TAP_WAIT_MS = 20_000L
+
     /** Asks that outlive a tap's wait (see [playList]). */
     private val late = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
@@ -310,7 +322,9 @@ object ExtensionAudio {
      * Plays [songs] from [picked] in the local player when an extension has the picked song's
      * audio (asked first, so a miss falls back to Spotify at once); the rest of [songs] is the
      * queue (see [AudioRoute.queue]). Downloaded songs play from their file, the picked one without
-     * the extensions being asked. False: no extension
+     * the extensions being asked. When every source refuses, the catalog is asked whether the
+     * row's stated length is simply wrong, and a contradicted length is re-asked once at the
+     * catalog's length ([askWithCorrection]) before the refusal stands. False: no extension
      * had it, the caller plays through Spotify. [isLatest] false once the answer came: a newer
      * song was asked for meanwhile, nothing plays (see SongPlayer.playThroughExtensions).
      * [startMs]: where in the picked song it starts (a resume).
@@ -341,11 +355,15 @@ object ExtensionAudio {
         // A downloaded song plays from its file whatever the extensions have: asked first, a miss (after
         // up to 13 s) sent a song marked downloaded to Spotify's stream.
         Saved.load()
+        // The length the catalog corrected the picked song to, when its stated length was
+        // contradicted after a refusal (see [askWithCorrection]): the queue carries it, so
+        // the player shows the true length and a later re-ask asks at it too.
+        var correctedMs: Long? = null
         if (!OfflineStore.isDownloaded(picked.spotifyTrackId)) {
-            // A tap waits [Extensions.PICK_AUDIO_MS] for the extensions, then Spotify plays the song.
-            // The outer bound also covers a wait in the extension's queue or for extensions still loading.
-            // The ask itself goes on longer: an answer that comes after Spotify started the song
-            // takes it back to the extension where it is ([late]), rather than the user doing so by hand.
+            // A tap waits [TAP_WAIT_MS] for the extensions: the ask, and the correction
+            // round after a refusal. The ask itself goes on longer: an answer that comes
+            // after the wait takes the song back to the extension where it is ([late]),
+            // rather than the user doing so by hand.
             picking.incrementAndGet()
             val cached = known[picked.spotifyTrackId]?.takeIf { it.fresh }?.stream
             // Right after a launch the extension may still be starting: its "none" then only means it
@@ -354,34 +372,66 @@ object ExtensionAudio {
             val wasStarting = Extensions.starting()
             val info = Extensions.trackInfo(picked.spotifyTrackId, picked.title, picked.singer, picked.album, picked.durationMs.toLong(), picked.coverUri, picked.isrc)
             val ask = if (cached != null) null else late.async {
-                Extensions.audio(info, timeoutMs = Extensions.AUDIO_MS)
-                    ?: if (wasStarting && Extensions.awaitStarted(START_WAIT_MS)) Extensions.audio(info, timeoutMs = Extensions.AUDIO_MS) else null
+                askWithCorrection(
+                    info,
+                    ask = { asked ->
+                        Extensions.audio(asked, timeoutMs = Extensions.AUDIO_MS)
+                            ?: if (wasStarting && Extensions.awaitStarted(START_WAIT_MS)) Extensions.audio(asked, timeoutMs = Extensions.AUDIO_MS) else null
+                    },
+                    correct = { correctedLengthOf(picked) },
+                    forgetMiss = { Extensions.forgetMiss(picked.spotifyTrackId) },
+                )
             }
-            val first = try {
-                cached ?: withTimeoutOrNull(Extensions.PICK_AUDIO_MS + 1_000) { ask!!.await() }
-            } finally { picking.decrementAndGet() } ?: run {
+            val answered = try {
+                cached?.let { it to null } ?: withTimeoutOrNull(TAP_WAIT_MS) { ask!!.await() }
+            } finally { picking.decrementAndGet() }
+            val first = answered?.first ?: run {
                 if (ask != null && !ask.isCompleted) {
-                    app.myspoti.host.android.Logbook.log("audio: no extension audio for ${picked.title} within ${(Extensions.PICK_AUDIO_MS + 1_000) / 1000} s: Spotify plays it, the extension's answer is still awaited")
+                    app.myspoti.host.android.Logbook.log("audio: no extension audio for ${picked.title} within ${TAP_WAIT_MS / 1000} s: Spotify plays it, the extension's answer is still awaited")
                     journal(picked.spotifyTrackId, info, "no answer within the tap's wait — the ask went on in the background; Spotify was offered the song")
                     awaited.add(picked.spotifyTrackId)
                     late.launch {
-                        val s = try { runCatching { ask.await() }.getOrNull() } finally { awaited.remove(picked.spotifyTrackId) }
+                        val lateAnswer = try { runCatching { ask.await() }.getOrNull() } finally { awaited.remove(picked.spotifyTrackId) }
+                        val s = lateAnswer?.first
                         if (s == null) {
                             journal(picked.spotifyTrackId, info, "the background ask ended: no extension had it")
                             return@launch
                         }
-                        journal(picked.spotifyTrackId, info, "answered after the tap's wait", s.providerId)
+                        val correctedMs = lateAnswer?.second
+                        journal(
+                            picked.spotifyTrackId,
+                            if (correctedMs != null) info.copy(durationMs = correctedMs) else info,
+                            if (correctedMs != null) "answered after the tap's wait, at the catalog's length (${info.durationMs / 1000} s → ${correctedMs / 1000} s)"
+                            else "answered after the tap's wait",
+                            s.providerId,
+                        )
                         keep(picked.spotifyTrackId, s)
                         withContext(Dispatchers.Main) { com.music.spotui.di.SongPlayer.extensionAnsweredLate(picked.spotifyTrackId) }
                     }
                 } else {
                     app.myspoti.host.android.Logbook.log("audio: no extension had ${picked.title}: Spotify plays it")
-                    journal(picked.spotifyTrackId, info, "no extension had it — Spotify was offered the song")
+                    val correctedMs = answered?.second
+                    journal(
+                        picked.spotifyTrackId, info,
+                        if (correctedMs != null) "no extension had it, even re-asked at the catalog's length (${correctedMs / 1000} s) — Spotify was offered the song"
+                        else "no extension had it — Spotify was offered the song",
+                    )
                 }
                 return false
             }
+            val corrected = answered?.second
+            correctedMs = corrected
             keep(picked.spotifyTrackId, first)
-            journal(picked.spotifyTrackId, info, if (cached != null) "answered from the answer kept earlier" else "answered", first.providerId)
+            journal(
+                picked.spotifyTrackId,
+                if (corrected != null) info.copy(durationMs = corrected) else info,
+                when {
+                    cached != null -> "answered from the answer kept earlier"
+                    corrected != null -> "answered after the stated length was corrected (${info.durationMs / 1000} s → ${corrected / 1000} s)"
+                    else -> "answered"
+                },
+                first.providerId,
+            )
         } else {
             journal(
                 picked.spotifyTrackId,
@@ -396,7 +446,10 @@ object ExtensionAudio {
             return true
         }
         val (list, at) = withContext(Dispatchers.Default) { AudioRoute.queue(songs, picked) }
-        val tracks = withContext(Dispatchers.Default) { list.map(::localTrack) }
+        val queueSongs = correctedMs?.let { ms ->
+            list.map { if (it.spotifyTrackId == picked.spotifyTrackId) it.copy(durationMs = ms.toInt()) else it }
+        } ?: list
+        val tracks = withContext(Dispatchers.Default) { queueSongs.map(::localTrack) }
         return withContext(Dispatchers.Main) {
             isLatest().also {
                 if (it) LocalPlayer.play(tracks, at, shuffle = shuffle, context = context, contextUri = contextUri, startMs = startMs, continues = true)
@@ -463,6 +516,31 @@ object ExtensionAudio {
         OfflineStore.tracks[s.spotifyTrackId]?.takeIf { OfflineStore.isDownloaded(s.spotifyTrackId) }?.let(OfflineStore::toLocalTrack)
             ?: if (Extensions.hasAudioSource()) localTrack(s) else null
 
+    /**
+     * The length the catalog says [picked] really is, when it contradicts the length the row
+     * states (CatalogCompletion.correctedDurationFromCatalog: the agreeing-cluster outvote,
+     * under the completion's own strict bar), or null when it does not. Asked only after
+     * every source refused the song: the sources score their candidates against the stated
+     * length, so a wrong one refuses the true copy everywhere at once, and nothing else in
+     * the app re-checks a complete row's length. Bounded by [CORRECTION_MS]; a catalog that
+     * does not answer in time leaves the refusal as it was.
+     */
+    private suspend fun correctedLengthOf(picked: SongsModel): Long? =
+        withTimeoutOrNull(CORRECTION_MS) {
+            com.music.spotui.data.api.CatalogCompletion.correctedDurationFromCatalog(
+                com.music.spotui.data.local.ImportedSong(
+                    key = picked.spotifyTrackId,
+                    spotifyTrackId = picked.spotifyTrackId,
+                    title = picked.title,
+                    artist = picked.singer,
+                    album = picked.album,
+                    durationMs = picked.durationMs.toLong(),
+                    coverUrl = picked.coverUri,
+                    isrc = picked.isrc,
+                )
+            )
+        }
+
     /** The song's title, artists, album and length from Spotify, for a play that knows only its uri. */
     private suspend fun lookup(trackId: String): SongsModel? = runCatching {
         kotlinx.coroutines.withTimeout(LOOKUP_MS) {
@@ -474,4 +552,26 @@ object ExtensionAudio {
     }.getOrNull()
 
     private const val LOOKUP_MS = 10_000L
+}
+
+/**
+ * One tap's ask of the audio sources, with the correction round after a refusal: [ask] at
+ * the song's stated metadata; when every source refused, [correct] is asked whether the
+ * catalog contradicts the stated length, and a contradicted length is re-asked once at the
+ * catalog's length (the remembered miss forgotten first — it was a miss of the wrong
+ * metadata, not of the song). Returns the stream that answered (null: none did) and the
+ * corrected length the re-ask carried (null: no correction was made), so the caller can
+ * journal the truth and carry the true length into the queue. A song the first ask answers
+ * never pays for the catalog round.
+ */
+internal suspend fun askWithCorrection(
+    info: TrackInfo,
+    ask: suspend (TrackInfo) -> AudioStream?,
+    correct: suspend () -> Long?,
+    forgetMiss: () -> Unit,
+): Pair<AudioStream?, Long?> {
+    ask(info)?.let { return it to null }
+    val corrected = correct()?.takeIf { it > 0 && it != info.durationMs } ?: return null to null
+    forgetMiss()
+    return ask(info.copy(durationMs = corrected)) to corrected
 }

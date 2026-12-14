@@ -51,7 +51,10 @@ import kotlin.math.abs
  * the agreeing hits outvote the row's own value, and the accepted hit's duration
  * replaces it. A lone contradicting candidate never outvotes a stated duration
  * (it is as likely a different recording as a wrong row), and a duration any
- * candidate corroborates is never overwritten.
+ * candidate corroborates is never overwritten. The pass gathers only for thin
+ * rows, so a complete row with a wrong duration can never self-heal here; when
+ * every audio source refuses such a song, [correctedDuration] is its way back
+ * in, under these same bars.
  *
  * Only blanks are ever filled — a field a song already carries is never overwritten,
  * with the single fenced exception of an outvoted duration (below) — and
@@ -293,6 +296,41 @@ object CatalogCompletion {
     /** [complete] against the live catalog chain. */
     suspend fun completeFromCatalog(songs: List<ImportedSong>): List<ImportedSong> =
         complete(songs, Gatherer { song -> catalogCandidates(song) })
+
+    /**
+     * The length [song] should be re-asked at after every audio source refused it, or null
+     * when the catalog does not contradict the length it states. The sources resolve by
+     * title, artist and duration and score their candidates against that duration, so a
+     * stated length that is simply wrong — 220 s for a 209 s recording, say — puts the true
+     * copy outside every source's window and the song can never play, however complete its
+     * row reads. [complete] cannot cure that: it gathers only for thin rows, so a complete
+     * row carrying a wrong length never re-enters completion and the agreeing-cluster
+     * outvote never gets to run. This door is the refusal's way back in: it gathers
+     * whatever the row's completeness, under exactly the bars above — the cluster outvote
+     * replaces a stated length two strict hits agree against, a blank length fills from an
+     * accepted hit — and one rule of its own: an ISRC-exact hit whose length contradicts
+     * the stated one beyond the length bar. That hit is the recording itself, so its length
+     * is the recording's; [completion] keeps the stated value there (only blanks fill), and
+     * a play refusal is the one place the contradiction is already proven to matter.
+     * Nothing is written anywhere: the caller re-asks once at the returned length.
+     */
+    suspend fun correctedDuration(song: ImportedSong, gather: Gatherer): Long? {
+        if (song.title.isBlank() || song.artist.isBlank()) return null
+        val candidates = runCatching { gather.candidates(song) }.getOrDefault(emptyList())
+        if (candidates.isEmpty()) return null
+        completion(song, candidates)?.durationMs
+            ?.takeIf { it > 0 && it != song.durationMs }
+            ?.let { return it }
+        val wanted = Match.isrc(song.isrc) ?: return null
+        return candidates.firstOrNull { Match.isrc(it.isrc) == wanted && it.durationMs > 0 }
+            ?.durationMs
+            ?.takeIf { song.durationMs <= 0 ||
+                OfflineDownloader.lengthMismatch(it / 1000, song.durationMs) != null }
+    }
+
+    /** [correctedDuration] against the live catalog chain. */
+    suspend fun correctedDurationFromCatalog(song: ImportedSong): Long? =
+        correctedDuration(song, Gatherer { catalogCandidates(it) })
 
     /**
      * The live candidates for [song]: the chain's ISRC-first resolve when the song carries
